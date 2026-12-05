@@ -1,0 +1,7 @@
+**
+!bridge/
+!bridge/*.java
+!runtime/
+!runtime/server-release.jar
+!runtime/start-server
+!runtime/sdk.py

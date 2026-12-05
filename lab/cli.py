@@ -1,0 +1,187 @@
+import argparse
+import hashlib
+import json
+import os
+import signal
+import subprocess
+import sys
+import time
+import urllib.request
+
+from .arena import play
+from .common import ARENA, DATA, JAR_SHA, JAR_URL, ROOT, TRAINING, WORKER, LabError
+from .model import Model
+from .sandbox import OWNER, Worker, remove
+from .state import Store, controller_active, exclusive
+from .training import round_once
+
+
+def setup():
+    subprocess.run(["docker", "info", "--format", "Docker {{.ServerVersion}}"], check=True)
+    jar = ROOT / "runtime/server-release.jar"
+    if not jar.is_file() or hashlib.sha256(jar.read_bytes()).hexdigest() != JAR_SHA:
+        temp = jar.with_suffix(".partial")
+        try:
+            with urllib.request.urlopen(JAR_URL, timeout=90) as src, temp.open("wb") as dest:
+                import shutil
+                shutil.copyfileobj(src, dest)
+            if hashlib.sha256(temp.read_bytes()).hexdigest() != JAR_SHA:
+                raise LabError("Official v160.8 artifact checksum mismatch")
+            os.replace(temp, jar)
+        finally:
+            temp.unlink(missing_ok=True)
+    for target, image in (("arena", ARENA), ("worker", WORKER)):
+        subprocess.run(["docker", "build", "--target", target, "-t", image, "."], cwd=ROOT, check=True)
+
+
+def cleanup():
+    (DATA / "live.json").unlink(missing_ok=True)
+    found = subprocess.run(["docker", "ps", "-aq", "--filter", f"label=serpulo-lab.owner={OWNER}"],
+                           capture_output=True, text=True, timeout=15)
+    if found.returncode:
+        raise LabError(found.stderr.strip()[:500] or "Docker daemon unavailable")
+    for cid in found.stdout.split():
+        remove(cid)
+
+
+def show_status(store):
+    rows = []
+    active = controller_active()
+    for profile in ("standard", "quick"):
+        latest = store.history(profile, 1)
+        state = f"round={latest[0]['id']} {latest[0]['status']}" if latest else "no rounds yet"
+        if latest and latest[0]["status"] in ("developing", "evaluating") and not active:
+            state += " (controller offline)"
+        rows.append(f"{profile}: champion={store.champion(profile)}; {state}")
+    try:
+        snapshot = json.loads((DATA / "live.json").read_text()) if active else None
+    except FileNotFoundError:
+        snapshot = None
+    if snapshot:
+        rows.append(f"match={snapshot['id']} {snapshot['purpose']} {snapshot['phase']} "
+                    f"{snapshot.get('t', 0):.0f}/{snapshot['seconds']}s; wave={snapshot.get('wave', '-')} "
+                    f"players={snapshot.get('players', '-')} requests={snapshot['requests']} "
+                    f"last={snapshot.get('latest_op') or '-'} action={snapshot.get('latest_action') or '-'}")
+    else:
+        rows.append("no live match")
+    return "\n".join(rows)
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Autonomous Serpulo training laboratory")
+    sub = parser.add_subparsers(dest="action", required=True)
+    for cmd in ("setup", "doctor"):
+        sub.add_parser(cmd)
+    status = sub.add_parser("status")
+    status.add_argument("--watch", action="store_true", help="follow live games and rounds")
+    history = sub.add_parser("history")
+    history.add_argument("--limit", type=int, default=5)
+    show = sub.add_parser("show")
+    show.add_argument("version")
+    show.add_argument("--file", help="print a single source file")
+    train = sub.add_parser("train")
+    runs = train.add_mutually_exclusive_group()
+    runs.add_argument("--rounds", type=int, default=1)
+    runs.add_argument("--forever", action="store_true")
+    train.add_argument("--steps", type=int, default=14, help="development tool calls per round")
+    practice = sub.add_parser("practice")
+    practice.add_argument("--arena", choices=TRAINING, default="A")
+    practice.add_argument("--seconds", type=int, default=40)
+    practice.add_argument("--version", help="defaults to the selected profile champion")
+    audit = sub.add_parser("audit")
+    audit.add_argument("--repeats", type=int, default=3)
+    rollback = sub.add_parser("rollback")
+    rollback.add_argument("--to", metavar="VERSION")
+    for command in (history, train, practice, rollback):
+        command.add_argument("--profile", choices=("standard", "quick"), default="standard")
+    args = parser.parse_args()
+    if args.action == "train" and (args.rounds < 1 or args.steps < 1):
+        parser.error("rounds and steps must be positive")
+    if args.action == "practice" and args.seconds < 1 or args.action == "audit" and args.repeats < 1:
+        parser.error("seconds and repeats must be positive")
+    if args.action == "setup":
+        with exclusive():
+            setup()
+            Store()
+        return
+    store = Store(readonly=args.action in ("status", "history", "show"))
+    if args.action == "status":
+        previous = None
+        while True:
+            current = show_status(store)
+            if current != previous:
+                print(current, flush=True)
+                previous = current
+            if not args.watch:
+                return
+            time.sleep(2)
+    if args.action == "history":
+        print(json.dumps(store.history(args.profile, args.limit), ensure_ascii=False, indent=2))
+        return
+    if args.action == "show":
+        files = store.files(args.version)
+        if args.file and args.file not in files:
+            raise LabError("Unknown file in this version")
+        print(files[args.file] if args.file else "\n".join(sorted(files)))
+        return
+    with exclusive():
+        if args.action == "rollback":
+            print("champion:", store.rollback(args.profile, args.to))
+            return
+        store.recover()
+        if args.action != "train":
+            cleanup()
+        if args.action == "doctor":
+            with Worker(store.files(store.seed)) as w:
+                w.build()
+                print(w.exec(["sh", "-c", "id && python3 -V && javac -version && cat /proc/net/dev"]).strip())
+                info = json.loads(subprocess.check_output(["docker", "inspect", w.name]))[0]["HostConfig"]
+                if info["NetworkMode"] != "none" or not info["ReadonlyRootfs"] or info.get("Binds"):
+                    raise LabError("Worker isolation settings differ from the expected configuration")
+            subprocess.run(["docker", "image", "inspect", "--format", "{{.Id}}", ARENA], check=True)
+            print("Container build and isolation check passed.")
+            return
+        if args.action == "practice":
+            version = args.version or store.champion(args.profile)
+            try:
+                model = Model()
+            except LabError:
+                model = None
+            result = play(store.files(version), args.arena, args.seconds, "manual-practice", model)
+            print(json.dumps(result, indent=2))
+            return
+        model = Model()
+        if args.action == "audit":
+            version = store.champion("standard")
+            for _ in range(args.repeats):
+                print(json.dumps(play(store.files(version), "H", 900, "blind-audit", model), indent=2), flush=True)
+            return
+        count = 0
+        while args.forever or count < args.rounds:
+            count += 1
+            try:
+                cleanup()
+                round_once(store, model, args.profile, args.steps)
+            except (OSError, EOFError, LabError, subprocess.SubprocessError) as exc:
+                if not args.forever:
+                    raise
+                print(f"Controller problem: {exc}. Retrying from the committed champion in 30s.", flush=True)
+                time.sleep(30)
+
+
+def entrypoint():
+    def stop(signum, frame):
+        raise KeyboardInterrupt()
+    signal.signal(signal.SIGTERM, stop)
+    try:
+        main()
+    except KeyboardInterrupt:
+        print("Stopped. The committed champion is available for the next run.", file=sys.stderr)
+        sys.exit(130)
+    except (LabError, OSError, EOFError, subprocess.SubprocessError, ValueError) as exc:
+        print("serpulo-lab:", str(exc), file=sys.stderr)
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    entrypoint()

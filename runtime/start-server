@@ -1,0 +1,6 @@
+#!/bin/sh
+set -eu
+mkdir -p /match/server/config/maps /match/client
+cp "/opt/serpulo/maps/serpulo/$1.msav" /match/server/config/maps/
+cd /match/server
+exec java -Xms64m -Xmx384m -XX:ActiveProcessorCount=2 -Duser.home=/match/server -jar /opt/serpulo/server.jar
