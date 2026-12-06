@@ -6,6 +6,7 @@ import tempfile
 import threading
 import time
 import unittest
+import urllib.error
 from contextlib import redirect_stdout
 from pathlib import Path
 from unittest.mock import Mock, patch
@@ -16,8 +17,8 @@ from lab.model import Model
 from lab.sandbox import IMPORT_CHECK, check_sources, source_id, source_path
 from lab.state import Store
 from lab.training import (
-    EDIT_SCRIPT, WRITE_SCRIPT, _detect_repeat_cycle, _has_meaningful_change, check_general, compact_history,
-    compare, comparison, develop, parse_call, practice, previous_feedback, round_once, workspace_call,
+    EDIT_SCRIPT, WRITE_SCRIPT, _detect_repeat_cycle, _has_meaningful_change, _shell_template, check_general,
+    compact_history, compare, comparison, develop, parse_call, practice, previous_feedback, round_once, workspace_call,
 )
 
 
@@ -580,10 +581,14 @@ class DeveloperTests(unittest.TestCase):
             {"build.sh": "true\n", "player.py": "import probe\n"},
         ))
 
-        truncated = json.loads(bounded_record({"op": "area", "x": 1, "y": 2}, {"tiles": "x" * 10000}, 12.34))
+        truncated = json.loads(bounded_record({"op": "area", "x": 1, "y": 2, "radius": 12}, {"tiles": "x" * 10000}, 12.34))
         self.assertTrue(truncated["truncated"])
         self.assertEqual(truncated["op"], "area")
-        self.assertEqual(truncated["request"]["op"], "area")
+        self.assertEqual(truncated["request"], {"op": "area", "x": 1, "y": 2, "radius": 12})
+
+        full_obs = json.loads(bounded_record({"op": "area", "x": 1, "y": 2, "radius": 12}, {"tiles": "x" * 60000}, 12.34, limit=96_000))
+        self.assertNotIn("truncated", full_obs)
+        self.assertEqual(len(full_obs["reply"]["tiles"]), 60000)
 
     def test_previous_feedback_compacts_history_and_deduplicates_pairs(self):
         with tempfile.TemporaryDirectory() as temp, patch("lab.state.DATA", Path(temp)), patch("lab.training.DATA", Path(temp)):
@@ -745,6 +750,121 @@ class DeveloperTests(unittest.TestCase):
             self.assertEqual(files, good_files)
             self.assertIn("aborted stuck repeat loop", draft["submission"])
             self.assertEqual(model_calls, 11)
+
+    def test_parametric_shell_loop_guard_large_observations_and_interrupted_history_filter(self):
+        self.assertEqual(_shell_template({"tool": "shell", "command": "print(s[0:400])"}), "print(s[<N>:<N>])")
+        self.assertEqual(_shell_template({"tool": "shell", "command": "print(s[0:20])"}), "print(s[<N>:<N>])")
+        self.assertIsNone(_shell_template({"tool": "read", "path": "player.py"}))
+
+        # Large (>48 KB) observations.jsonl line is copied intact by practice().
+        with tempfile.TemporaryDirectory() as temp, patch("lab.training.DATA", Path(temp)):
+            match = Path(temp) / "matches" / "bigobs"
+            match.mkdir(parents=True)
+            obs_line = bounded_record({"op": "area", "x": 10, "y": 20, "radius": 12}, {"tiles": "z" * 60000}, 5.0, limit=96_000) + "\n"
+            (match / "observations.jsonl").write_text(obs_line)
+            dev, ids = Mock(), []
+            dev.snapshot.return_value = {"player.py": "pass", "build.sh": "true"}
+            report = {"id": "bigobs", "outcome": "timeout", "progress": 0.0}
+            with patch("lab.training.play", return_value=report):
+                store = Mock()
+                store.version.return_value = "v-obs"
+                response = practice(dev, None, "A", 10, ids, store)
+            received = {args[0][-1]: args[1] for args, _ in dev.exec.call_args_list}
+            parsed_obs = json.loads(received[response["observations.jsonl"]])
+            self.assertEqual(len(parsed_obs["reply"]["tiles"]), 60000)
+
+        # Interrupted rounds without candidates are filtered out of recent_experiments, and parametric shell loops warn at 4x, block at 5x, abort after 6 blocks.
+        with tempfile.TemporaryDirectory() as temp, patch("lab.state.DATA", Path(temp)), patch("lab.training.DATA", Path(temp)):
+            store = Store()
+            self.addCleanup(store.db.close)
+            r_good, parent = store.begin("standard")
+            cand = store.version({"build.sh": "true\n", "player.py": "# cand\n"})
+            store.stage(r_good, cand, {})
+            store.finish(r_good, "rejected", {"reason": "tied"})
+            for _ in range(3):
+                r_int, _ = store.begin("standard")
+                store.finish(r_int, "interrupted", {"reason": "model connection failed (URLError)"})
+            r_cur, _ = store.begin("standard")
+            state = {"files": dict(store.files(parent))}
+            seen_messages = []
+            ws_calls = []
+
+            class FakeWorker:
+                def __init__(self, files, **kw):
+                    pass
+                def __enter__(self):
+                    return self
+                def __exit__(self, *exc):
+                    pass
+                def snapshot(self):
+                    return dict(state["files"])
+                def build(self):
+                    pass
+
+            script = [
+                {"tool_calls": [{"id": f"p{k}", "function": {
+                    "name": "shell",
+                    "arguments": json.dumps({"command": f"python3 -c 'print(s[0:{1000 - k * 50}])'"}),
+                }}]}
+                for k in range(15)
+            ]
+            idx = 0
+
+            class FakeModel:
+                def completion(self, messages, tools=None):
+                    nonlocal idx
+                    seen_messages.append([dict(m) for m in messages])
+                    reply = script[idx]
+                    idx += 1
+                    return reply
+
+            def fake_ws(dev, call):
+                ws_calls.append(call)
+                return "slice\n"
+
+            with patch("lab.training.Worker", FakeWorker), patch("lab.training.workspace_call", fake_ws), \
+                 redirect_stdout(io.StringIO()):
+                with self.assertRaises(CandidateError) as ctx:
+                    develop(store, FakeModel(), r_cur, "standard", parent, "ctx", max_steps=15)
+
+            self.assertIn("stuck in repeated blocked tool-call loop", str(ctx.exception))
+            init_payload = json.loads(seen_messages[0][1]["content"])
+            self.assertEqual([e["candidate"] for e in init_payload["recent_experiments"]], [cand])
+            # 4 allowed parametric shell calls + 6 blocked calls = 10 calls total (only 4 reached workspace_call).
+            self.assertEqual(len(ws_calls), 4)
+            self.assertEqual(idx, 10)
+            fb4 = json.loads(seen_messages[4][-1]["content"])
+            self.assertIn("4 consecutive nearly-identical shell commands", fb4.get("warning", ""))
+            fb5 = json.loads(seen_messages[5][-1]["content"])
+            self.assertIn("blocked repetitive shell loop", fb5["result"]["error"])
+
+    def test_model_completion_retries_transient_urlerror_beyond_five_attempts(self):
+        with tempfile.TemporaryDirectory() as temp, patch("lab.model.ROOT", Path(temp)):
+            (Path(temp) / "lab.local.json").write_text(json.dumps({
+                "api_key": "k", "endpoint": "https://example.invalid/v1", "model": "m",
+            }))
+            with patch.dict(os.environ, {}, clear=True):
+                m = Model()
+
+            attempts = {"n": 0}
+            def flaky_post(*args, **kwargs):
+                attempts["n"] += 1
+                if attempts["n"] <= 6:
+                    raise urllib.error.URLError(ConnectionRefusedError("refused"))
+                return {"choices": [{"message": {"role": "assistant", "content": "recovered"}}], "usage": {"prompt_tokens": 3, "completion_tokens": 1}}
+
+            with patch("lab.model.post", side_effect=flaky_post), patch("lab.model.time.sleep") as sleep_mock:
+                msg = m.completion([{"role": "user", "content": "hi"}])
+            self.assertEqual(msg["content"], "recovered")
+            self.assertEqual(attempts["n"], 7)
+            self.assertEqual(sleep_mock.call_count, 6)
+
+            with patch("lab.model.post", side_effect=urllib.error.URLError(ConnectionRefusedError("down"))), \
+                 patch("lab.model.time.sleep") as sleep_mock2:
+                with self.assertRaises(LabError) as ctx:
+                    m.completion([{"role": "user", "content": "hi"}])
+            self.assertEqual(str(ctx.exception), "model connection failed (URLError: ConnectionRefusedError)")
+            self.assertEqual(sleep_mock2.call_count, 9)
 
 
 class ArenaStartupTests(unittest.TestCase):

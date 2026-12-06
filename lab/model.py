@@ -80,7 +80,7 @@ class Model:
             self.token, self.expiry = token["access_token"], now + token["expires_in"]
             return self.token
 
-    def completion(self, messages, max_tokens=8192, timeout=150, tools=None):
+    def completion(self, messages, max_tokens=8192, timeout=180, tools=None):
         deadline = time.monotonic() + timeout
         payload = {"model": self.model, "messages": messages, "temperature": 0.35, "max_tokens": max_tokens}
         with self._lock:
@@ -88,7 +88,9 @@ class Model:
         if use_tools:
             payload["tools"] = tools
         last = "timeout"
-        for attempt in range(5):
+        max_attempts = 10
+        empty_replies = 0
+        for attempt in range(max_attempts):
             try:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
@@ -106,7 +108,10 @@ class Model:
                     self.calls += 1
                     self.input_tokens += usage.get("prompt_tokens", 0)
                     self.output_tokens += usage.get("completion_tokens", 0)
-                if (message.get("content") or "").strip() or message.get("tool_calls") or attempt >= 2:
+                if (message.get("content") or "").strip() or message.get("tool_calls"):
+                    return message
+                empty_replies += 1
+                if empty_replies >= 3:
                     return message
                 last = "empty model response"
             except urllib.error.HTTPError as exc:
@@ -120,10 +125,17 @@ class Model:
                         self.token = None
                 elif exc.code not in (408, 429, 500, 502, 503, 504):
                     raise LabError(last) from exc
-            except (TimeoutError, urllib.error.URLError, http.client.HTTPException,
+            except urllib.error.URLError as exc:
+                cause = type(exc.reason).__name__ if isinstance(exc.reason, BaseException) else ""
+                last = f"model connection failed (URLError: {cause})" if cause else "model connection failed (URLError)"
+            except (TimeoutError, http.client.HTTPException,
                     ValueError, KeyError, IndexError, OSError) as exc:
                 last = f"model connection failed ({type(exc).__name__})"
-            time.sleep(max(0, min(2**attempt + random.random(), deadline - time.monotonic())))
+            if attempt + 1 < max_attempts:
+                remaining = deadline - time.monotonic()
+                if remaining <= 1.0:
+                    break
+                time.sleep(min(min(25, 2**attempt) + random.random(), remaining - 0.5))
         raise LabError(last)
 
     def chat(self, messages, max_tokens=3500, timeout=100):

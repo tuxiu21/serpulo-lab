@@ -48,7 +48,7 @@ Engineering approach:
 - Choose one concrete, testable bottleneck per round based on recent reports and practice diagnostics (e.g. working conveyors into core, power grid generation & node links, feeding smelters & unit factories, configuring unit production, commanding squads to destroy enemy defenses & cores, scaling up tech tiers).
 - Always test edits with practice before submitting, inspect stderr_tail / failed_actions / gains, fix bugs, and reserve steps to run sh build.sh and call submit cleanly.
 - Keep exploration brief (at most 1-2 quick probes if needed, then restore/build the real policy in player.py); never leave a throwaway probe as player.py when steps run low. Prior candidates' file lists appear in recent_experiments and can be inspected with read_version; reusable generic notes/helpers (no map data) may be kept in /work.
-- Practice snapshots /work (not /tmp), builds and runs player.py in a separate container, and copies logs into /tmp/last-player.log (last 48 KB; print short one-line records to stderr), /tmp/last-actions.jsonl, and /tmp/last-observations.jsonl (sampled 0.5s/op, entries >9 KB truncated to {t,op,truncated,prefix}). Keep one-off diagnostic files in /tmp.
+- Practice snapshots /work (not /tmp), builds and runs player.py in a separate container, and copies logs into /tmp/last-player.log (last 48 KB; print short one-line records to stderr), /tmp/last-actions.jsonl, and /tmp/last-observations.jsonl (sampled 0.5s/op, entries >96 KB truncated to {t,op,request,truncated,prefix}). Keep one-off diagnostic files in /tmp.
 Use the supplied native function tools one at a time. If this provider exposes text only,
 send one tool call per turn. To write source code, put WRITE and its path on the
 first line, then the complete literal file on subsequent lines. No JSON escaping or code fences
@@ -253,20 +253,23 @@ def practice(dev, model, alias, duration, practices, store):
     directory = DATA / "matches" / match_id
     feedback = {"report": result, "version": version}
     tails = {}
-    for source, destination in (("trace.jsonl", "last-actions.jsonl"),
-                                ("observations.jsonl", "last-observations.jsonl"), ("player.log", "last-player.log")):
+    for source, destination, max_bytes in (
+        ("trace.jsonl", "last-actions.jsonl", 48000),
+        ("observations.jsonl", "last-observations.jsonl", 512000),
+        ("player.log", "last-player.log", 48000),
+    ):
         path = directory / source
         tail = b""
         if path.is_file():
             with path.open("rb") as file:
                 size = path.stat().st_size
-                if size > 48000:
-                    file.seek(-48000, 2)
-                    raw = file.read(48000)
+                if size > max_bytes:
+                    file.seek(-max_bytes, 2)
+                    raw = file.read(max_bytes)
                     nl = raw.find(b"\n")
                     tail = raw[nl + 1:] if 0 <= nl < len(raw) - 1 else raw
                 else:
-                    tail = file.read(48000)
+                    tail = file.read(max_bytes)
         text = tail.decode(errors="replace")
         tails[source] = text
         target = "/tmp/" + destination
@@ -473,12 +476,36 @@ def _detect_repeat_cycle(history, call_sig):
     return None
 
 
+def _shell_template(call):
+    """Normalize numeric literals in shell commands to catch parametric decay loops."""
+    if call.get("tool") != "shell":
+        return None
+    cmd = str(call.get("command", "")).strip()
+    if not cmd:
+        return None
+    return re.sub(r"\b\d+\b", "<N>", cmd)
+
+
+def _trailing_streak(items, target):
+    if target is None:
+        return 0
+    streak = 0
+    for item in reversed(items):
+        if item == target:
+            streak += 1
+        else:
+            break
+    return streak
+
+
 def develop(store, model, number, profile, parent, context, max_steps):
     parent_files = store.files(parent)
     history = []
     allowed_versions = {parent}
-    for row in store.history(profile, 6):
+    for row in store.history(profile, 12):
         if row["id"] == number:
+            continue
+        if row["status"] == "interrupted" and not row["candidate"]:
             continue
         entry = {k: row[k] for k in ("candidate", "status")} | previous_feedback(row["detail"], allowed_versions, store)
         if row["candidate"]:
@@ -486,6 +513,8 @@ def develop(store, model, number, profile, parent, context, max_steps):
             if store.has_version(row["candidate"]):
                 entry["files"] = sorted(store.files(row["candidate"]).keys())
         history.append(entry)
+        if len(history) >= 5:
+            break
     manifest, inline_sources = initial_workspace_summary(parent_files)
     messages = [
         {"role": "system", "content": SYSTEM + "\n" + PROTOCOL},
@@ -505,6 +534,7 @@ def develop(store, model, number, profile, parent, context, max_steps):
     stuck_abort = False
     last_good_files = None
     call_history = []
+    shell_templates = []
     directory = DATA / "rounds" / str(number)
     directory.mkdir(parents=True, exist_ok=True)
     with Worker(parent_files) as dev, (directory / "developer.jsonl").open("a") as trace:
@@ -522,6 +552,7 @@ def develop(store, model, number, profile, parent, context, max_steps):
             tool = None
             call_sig = None
             repeat_info = None
+            shell_template_streak = 0
             practice_failed = False
             step_blocked = False
             try:
@@ -531,6 +562,9 @@ def develop(store, model, number, profile, parent, context, max_steps):
                 call_sig = json.dumps(call, sort_keys=True, ensure_ascii=False)
                 repeat_info = _detect_repeat_cycle(call_history, call_sig)
                 call_history.append(call_sig)
+                tmpl = _shell_template(call)
+                shell_templates.append(tmpl)
+                shell_template_streak = _trailing_streak(shell_templates, tmpl)
                 if repeat_info and repeat_info[0] == "block":
                     step_blocked = True
                     _, period, count = repeat_info
@@ -542,6 +576,12 @@ def develop(store, model, number, profile, parent, context, max_steps):
                     raise ValueError(
                         f"blocked repeated {period}-step tool-call loop ({tool} repeating identical cycle); "
                         "stop repeating the same sequence and change your code or approach"
+                    )
+                if shell_template_streak >= 5:
+                    step_blocked = True
+                    raise ValueError(
+                        f"blocked repetitive shell loop ({shell_template_streak}x consecutive commands differing only in numbers); "
+                        "aggregate your inspection in one script or choose a different action (edit code, run practice, or submit)"
                     )
                 if tool in WORKSPACE_TOOLS:
                     result = workspace_call(dev, call)
@@ -605,6 +645,7 @@ def develop(store, model, number, profile, parent, context, max_steps):
             except (CandidateError, ValueError, KeyError, TypeError) as error:
                 if call_sig is None:
                     call_history.append(None)
+                    shell_templates.append(None)
                 result = {"error": str(error)[:3500]}
                 print(f"  development feedback: {str(error)[:240]}", flush=True)
             if step_blocked:
@@ -629,6 +670,11 @@ def develop(store, model, number, profile, parent, context, max_steps):
                 else:
                     warnings.append(f"Repeated identical {period}-step tool-call loop (2 cycles in a row). "
                                     "Change your code or approach instead of repeating the same cycle.")
+            if shell_template_streak == 4 and not step_blocked:
+                warnings.append(
+                    "4 consecutive nearly-identical shell commands (differing only in numbers); "
+                    "combine your query into one script or move on to editing/practicing."
+                )
             if 3 <= blocked_repeat_streak < 6:
                 warnings.append(
                     f"Blocked {blocked_repeat_streak} times in a row; this session will abort at 6 consecutive blocks "

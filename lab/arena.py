@@ -26,12 +26,18 @@ class CandidateMatchError(CandidateError):
         self.match_id = match_id
 
 
-def bounded_record(request, reply, timestamp):
+def bounded_record(request, reply, timestamp, limit=9000):
     entry = {"t": round(timestamp, 2), "request": request, "reply": reply}
     line = json_line(entry)
-    if len(line) > 9000:
+    if len(line) > limit:
         op = request["op"][:64]
-        line = json_line({"t": entry["t"], "op": op, "request": {"op": op}, "truncated": True, "prefix": line[:8000]})
+        req_summary = {
+            k: v for k, v in request.items()
+            if isinstance(v, (str, int, float, bool)) and len(str(v)) <= 64
+        }
+        req_summary["op"] = op
+        prefix_len = max(1000, limit - 1000)
+        line = json_line({"t": entry["t"], "op": op, "request": req_summary, "truncated": True, "prefix": line[:prefix_len]})
     return line
 # Read-only server instrumentation. The candidate never receives this console or its responses.
 SAMPLE = """
@@ -403,7 +409,7 @@ def play(files, alias, seconds, purpose, model=None, abort=None):
                         overflow_actions += 1
                         recent_actions.append(line)
                 if op in READS and now - last_observed.get(op, -10) >= .5:
-                    observations.append(bounded_record(q, reply, now-start))
+                    observations.append(bounded_record(q, reply, now-start, limit=96_000))
                     last_observed[op] = now
             if not (broker.calls.keys() & (READS | ACTIONS)):
                 raise CandidateError("player made no game observations or actions")
