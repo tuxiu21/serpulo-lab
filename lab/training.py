@@ -44,7 +44,7 @@ scripts tied to a particular map. Keep stored experiment notes generic as well. 
 read only ordinary player observations. The judge uses the stock server at normal speed.
 Engineering approach:
 - Keep code modular (split helpers like map scanning, routing, power, economy, production, combat into clean modules imported by player.py).
-- Prefer the edit tool for targeted changes instead of rewriting entire large files.
+- Build incrementally on the incumbent's existing modules in /work (already provided in sources) using edit for targeted changes instead of rewriting working files from scratch.
 - Choose one concrete, testable bottleneck per round based on recent reports and practice diagnostics (e.g. working conveyors into core, power grid generation & node links, feeding smelters & unit factories, configuring unit production, commanding squads to destroy enemy defenses & cores, scaling up tech tiers).
 - Always test edits with practice before submitting, inspect stderr_tail / failed_actions / gains, fix bugs, and reserve steps to run sh build.sh and call submit cleanly.
 - Keep exploration brief (at most 1-2 quick probes if needed, then restore/build the real policy in player.py); never leave a throwaway probe as player.py when steps run low. Prior candidates' file lists appear in recent_experiments and can be inspected with read_version; reusable generic notes/helpers (no map data) may be kept in /work.
@@ -103,6 +103,8 @@ text = p.read_text(encoding='utf-8')
 old, new = req['old'], req['new']
 if not old:
     raise SystemExit('old text must be non-empty')
+if old == new:
+    raise SystemExit('old and new are identical; no change made')
 count = text.count(old)
 if count == 0:
     raise SystemExit('old text not found in ' + req['path'])
@@ -131,6 +133,20 @@ sys.stdout.write(chunk)
 """
 
 
+WRITE_SCRIPT = """
+import sys
+from pathlib import Path
+p = Path(sys.argv[1])
+data = sys.stdin.buffer.read()
+if p.is_file() and p.read_bytes() == data:
+    print('unchanged ' + sys.argv[1] + ' (file already has identical content; edit a different part or proceed to next step)')
+else:
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_bytes(data)
+    print('saved ' + sys.argv[1])
+"""
+
+
 def workspace_call(dev, call):
     tool = call["tool"]
     if tool == "read":
@@ -151,9 +167,7 @@ def workspace_call(dev, call):
         path = source_path(call["path"])
         if not isinstance(call["content"], str) or len(call["content"].encode()) > 160000:
             raise ValueError("invalid source size")
-        script = "from pathlib import Path;import sys;p=Path(sys.argv[1]);p.parent.mkdir(parents=True,exist_ok=True);p.write_bytes(sys.stdin.buffer.read())"
-        dev.exec(["python3", "-IS", "-c", script, path], call["content"])
-        return "saved " + path
+        return dev.exec(["python3", "-IS", "-c", WRITE_SCRIPT, path], call["content"]).strip()
     elif tool == "delete":
         return dev.exec(["rm", "--", source_path(call["path"])])
     elif tool == "shell":
@@ -317,6 +331,39 @@ def previous_feedback(detail, allowed, store):
     return info
 
 
+def _compact_tool_call(tc):
+    fn = tc.get("function")
+    if not isinstance(fn, dict):
+        return tc
+    raw = fn.get("arguments")
+    if not isinstance(raw, str) or len(raw) <= 1200:
+        return tc
+    name = fn.get("name")
+    try:
+        args = json.loads(raw)
+    except ValueError:
+        return tc
+    if not isinstance(args, dict):
+        return tc
+    changed = False
+    compacted = dict(args)
+    if name == "write" and isinstance(compacted.get("content"), str) and len(compacted["content"]) > 900:
+        compacted["content"] = f"[older write ({len(compacted['content'])} chars) compacted; use read if needed]"
+        changed = True
+    elif name == "edit":
+        for key in ("old", "new"):
+            val = compacted.get(key)
+            if isinstance(val, str) and len(val) > 500:
+                compacted[key] = f"[older edit {key} ({len(val)} chars) compacted]"
+                changed = True
+    elif name == "shell" and isinstance(compacted.get("command"), str) and len(compacted["command"]) > 1200:
+        compacted["command"] = compacted["command"][:600] + "\n...[older shell command compacted]"
+        changed = True
+    if not changed:
+        return tc
+    return {**tc, "function": {**fn, "arguments": json.dumps(compacted, ensure_ascii=False)}}
+
+
 def compact_history(messages, keep_recent=10, budget=85000):
     total = sum(len(str(m.get("content") or "")) + len(str(m.get("tool_calls") or "")) for m in messages)
     if total <= budget or len(messages) <= 2 + keep_recent:
@@ -325,6 +372,8 @@ def compact_history(messages, keep_recent=10, budget=85000):
         content = msg.get("content")
         if msg.get("role") in ("tool", "user") and isinstance(content, str) and len(content) > 1200:
             msg["content"] = content[:900] + "\n...[older tool output compacted; re-read file if needed]"
+        elif msg.get("role") == "assistant" and isinstance(msg.get("tool_calls"), list):
+            msg["tool_calls"] = [_compact_tool_call(tc) for tc in msg["tool_calls"]]
 
 
 def initial_workspace_summary(parent_files):
@@ -372,6 +421,8 @@ def develop(store, model, number, profile, parent, context, max_steps):
     practiced_pairs = set()
     failed_versions = set()
     last_good_files = None
+    last_call_sig = None
+    repeat_streak = 0
     directory = DATA / "rounds" / str(number)
     directory.mkdir(parents=True, exist_ok=True)
     with Worker(parent_files) as dev, (directory / "developer.jsonl").open("a") as trace:
@@ -386,10 +437,24 @@ def develop(store, model, number, profile, parent, context, max_steps):
             trace.flush()
             # The candidate's text is data, and only a single scoped tool call is dispatched.
             messages.append(assistant)
+            tool = None
+            step_repeated = False
             try:
                 call = model_call(assistant, native)
                 tool = call["tool"]
                 print(f"  developer {i+1}/{max_steps}: {tool}", flush=True)
+                call_sig = json.dumps(call, sort_keys=True, ensure_ascii=False)
+                if call_sig == last_call_sig:
+                    repeat_streak += 1
+                    step_repeated = True
+                else:
+                    last_call_sig = call_sig
+                    repeat_streak = 0
+                if repeat_streak >= 2:
+                    raise ValueError(
+                        f"blocked repeated identical {tool} call ({repeat_streak + 1}x in a row); "
+                        "stop repeating and choose a different action (edit code, inspect logs, run practice, or submit)"
+                    )
                 if tool in WORKSPACE_TOOLS:
                     result = workspace_call(dev, call)
                 elif tool == "read_version":
@@ -422,15 +487,27 @@ def develop(store, model, number, profile, parent, context, max_steps):
                 else:
                     raise ValueError("unknown tool")
             except (CandidateError, ValueError, KeyError, TypeError) as error:
+                if not step_repeated:
+                    last_call_sig = None
+                    repeat_streak = 0
                 result = {"error": str(error)[:3500]}
                 print(f"  development feedback: {str(error)[:240]}", flush=True)
             trace.write(json.dumps({"step": i+1, "result": result}, ensure_ascii=False)+"\n")
             trace.flush()
             steps_left = max_steps - i - 1
             payload = {"steps_left": steps_left}
+            warnings = []
+            if isinstance(result, str) and result.startswith("unchanged "):
+                warnings.append("write made no change because the file already had identical content; "
+                                "make a targeted edit or move on to practice/submit.")
+            if step_repeated and repeat_streak == 1:
+                warnings.append(f"Repeated identical {tool} call (2x in a row). "
+                                "Do not repeat unchanged calls; choose a different action.")
             if steps_left <= 6:
-                payload["warning"] = ("Few steps left: stop probing, ensure player.py is your complete playable "
-                                      "policy (not a temporary probe), verify with practice, and call submit.")
+                warnings.append("Few steps left: stop probing, ensure player.py is your complete playable "
+                                "policy (not a temporary probe), verify with practice, and call submit.")
+            if warnings:
+                payload["warning"] = " ".join(warnings)
             payload["result"] = result
             feedback = {"role": "user", "content": json.dumps(payload, ensure_ascii=False)[:22000]}
             if native:

@@ -15,7 +15,10 @@ from lab.common import CandidateError, LabError
 from lab.model import Model
 from lab.sandbox import IMPORT_CHECK, check_sources, source_id, source_path
 from lab.state import Store
-from lab.training import check_general, compact_history, compare, comparison, develop, parse_call, practice, round_once
+from lab.training import (
+    EDIT_SCRIPT, WRITE_SCRIPT, check_general, compact_history, compare, comparison,
+    develop, parse_call, practice, round_once,
+)
 
 
 def result(arena, outcome="timeout", progress=0):
@@ -253,6 +256,85 @@ class DeveloperTests(unittest.TestCase):
             self.assertEqual(files, good_files)
             self.assertIn("last passing practice", draft["submission"])
 
+    def test_noop_write_edit_and_repeated_call_guard(self):
+        import subprocess, sys
+        with tempfile.TemporaryDirectory() as temp:
+            p = Path(temp)
+            w1 = subprocess.run([sys.executable, "-c", WRITE_SCRIPT, "player.py"], cwd=temp, input="print(1)\n", capture_output=True, text=True)
+            self.assertEqual(w1.returncode, 0)
+            self.assertEqual(w1.stdout.strip(), "saved player.py")
+            w2 = subprocess.run([sys.executable, "-c", WRITE_SCRIPT, "player.py"], cwd=temp, input="print(1)\n", capture_output=True, text=True)
+            self.assertEqual(w2.returncode, 0)
+            self.assertTrue(w2.stdout.strip().startswith("unchanged player.py"))
+
+            noop_edit = subprocess.run(
+                [sys.executable, "-c", EDIT_SCRIPT], cwd=temp,
+                input=json.dumps({"path": "player.py", "old": "print(1)", "new": "print(1)"}),
+                capture_output=True, text=True,
+            )
+            self.assertNotEqual(noop_edit.returncode, 0)
+            self.assertIn("identical", noop_edit.stderr)
+
+        with tempfile.TemporaryDirectory() as temp, patch("lab.state.DATA", Path(temp)), patch("lab.training.DATA", Path(temp)):
+            store = Store()
+            self.addCleanup(store.db.close)
+            r1, parent = store.begin("standard")
+            parent_files = dict(store.files(parent))
+            state = {"files": dict(parent_files)}
+            seen_messages = []
+            ws_calls = []
+
+            class FakeWorker:
+                def __init__(self, files, **kw):
+                    self._files = dict(files)
+                def __enter__(self):
+                    return self
+                def __exit__(self, *exc):
+                    pass
+                def snapshot(self):
+                    return dict(state["files"])
+                def build(self):
+                    pass
+
+            same_write = {"tool_calls": [{"id": "w", "function": {"name": "write", "arguments": json.dumps({"path": "player.py", "content": parent_files["player.py"]})}}]}
+            changed_write = {"tool_calls": [{"id": "w4", "function": {"name": "write", "arguments": json.dumps({"path": "player.py", "content": "# updated\n"})}}]}
+            submit_call = {"tool_calls": [{"id": "s1", "function": {"name": "submit", "arguments": json.dumps({"hypothesis": "h", "change": "c", "expected": "e"})}}]}
+            calls = iter([
+                same_write,
+                {**same_write, "tool_calls": [{**same_write["tool_calls"][0], "id": "w2"}]},
+                {**same_write, "tool_calls": [{**same_write["tool_calls"][0], "id": "w3"}]},
+                changed_write,
+                submit_call,
+            ])
+
+            class FakeModel:
+                def completion(self, messages, tools=None):
+                    seen_messages.append([dict(m) for m in messages])
+                    return next(calls)
+
+            def fake_workspace_call(dev, call):
+                ws_calls.append(call["tool"])
+                path = call["path"]
+                if state["files"].get(path) == call["content"]:
+                    return f"unchanged {path} (file already has identical content)"
+                state["files"][path] = call["content"]
+                return "saved " + path
+
+            with patch("lab.training.Worker", FakeWorker), patch("lab.training.workspace_call", fake_workspace_call), \
+                 redirect_stdout(io.StringIO()):
+                files, draft = develop(store, FakeModel(), r1, "standard", parent, "ctx", max_steps=10)
+
+            self.assertEqual(files["player.py"], "# updated\n")
+            self.assertEqual(draft["hypothesis"], "h")
+            # 3rd identical write was blocked before workspace_call ran, so only 3 workspace_calls occurred (w1, w2, w4).
+            self.assertEqual(len(ws_calls), 3)
+            fb1 = json.loads(seen_messages[1][-1]["content"])
+            self.assertIn("write made no change", fb1.get("warning", ""))
+            fb2 = json.loads(seen_messages[2][-1]["content"])
+            self.assertIn("Repeated identical write call (2x in a row)", fb2.get("warning", ""))
+            fb3 = json.loads(seen_messages[3][-1]["content"])
+            self.assertIn("blocked repeated identical write call (3x in a row)", fb3["result"]["error"])
+
     def test_import_check_catches_missing_module_without_executing_player(self):
         import subprocess, sys
         with tempfile.TemporaryDirectory() as temp:
@@ -281,13 +363,23 @@ class DeveloperTests(unittest.TestCase):
         self.assertIn("compacted", msgs[3]["content"])
         self.assertEqual(len(msgs[-1]["content"]), 6000)
 
-        # Tool-call arguments also count toward the compaction budget.
+        # Tool-call arguments also count toward the compaction budget and older large write/edit/shell calls are compacted to valid JSON.
         tc_msgs = [{"role": "system", "content": "sys"}, {"role": "user", "content": "init"}]
         for i in range(6):
-            tc_msgs.append({"role": "assistant", "content": "", "tool_calls": [{"function": {"arguments": "a" * 4000}}]})
+            tc_msgs.append({"role": "assistant", "content": "", "tool_calls": [
+                {"id": f"c{i}", "type": "function", "function": {
+                    "name": "write",
+                    "arguments": json.dumps({"path": f"m{i}.py", "content": "a" * 4000}),
+                }}
+            ]})
             tc_msgs.append({"role": "tool", "content": "b" * 1500})
         compact_history(tc_msgs, keep_recent=4, budget=20000)
         self.assertIn("compacted", tc_msgs[3]["content"])
+        old_args = json.loads(tc_msgs[2]["tool_calls"][0]["function"]["arguments"])
+        self.assertEqual(old_args["path"], "m0.py")
+        self.assertIn("older write (4000 chars) compacted", old_args["content"])
+        recent_args = json.loads(tc_msgs[-2]["tool_calls"][0]["function"]["arguments"])
+        self.assertEqual(len(recent_args["content"]), 4000)
 
         with tempfile.TemporaryDirectory() as temp, patch("lab.model.ROOT", Path(temp)):
             (Path(temp) / "lab.local.json").write_text(json.dumps({
