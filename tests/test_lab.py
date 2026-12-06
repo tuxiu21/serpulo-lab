@@ -10,14 +10,14 @@ from contextlib import redirect_stdout
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from lab.arena import Arena, CandidateMatchError, play, prune_matches, summarize
+from lab.arena import Arena, CandidateMatchError, bounded_record, play, prune_matches, summarize
 from lab.common import CandidateError, LabError
 from lab.model import Model
 from lab.sandbox import IMPORT_CHECK, check_sources, source_id, source_path
 from lab.state import Store
 from lab.training import (
-    EDIT_SCRIPT, WRITE_SCRIPT, _detect_repeat_cycle, check_general, compact_history, compare, comparison,
-    develop, parse_call, practice, round_once,
+    EDIT_SCRIPT, WRITE_SCRIPT, _detect_repeat_cycle, _has_meaningful_change, check_general, compact_history,
+    compare, comparison, develop, parse_call, practice, previous_feedback, round_once, workspace_call,
 )
 
 
@@ -556,6 +556,195 @@ class DeveloperTests(unittest.TestCase):
             self.assertEqual(store.champion("standard"), parent)
             self.assertEqual(store.rollback("quick", None), parent)
             self.assertEqual(store.files(candidate)["player.py"], "print('candidate')")
+
+    def test_workspace_rejects_compaction_placeholders_and_probe_only_diffs(self):
+        dev = Mock()
+        for placeholder in (
+            "[older write (1336 chars) compacted; use read if needed]",
+            "prefix [older edit new (900 chars) compacted]",
+        ):
+            with self.assertRaises(ValueError):
+                workspace_call(dev, {"tool": "write", "path": "tools/combat.py", "content": placeholder})
+            with self.assertRaises(ValueError):
+                workspace_call(dev, {"tool": "edit", "path": "tools/combat.py", "old": "x", "new": placeholder})
+            with self.assertRaises(ValueError):
+                workspace_call(dev, {"tool": "edit", "path": "tools/combat.py", "old": placeholder, "new": "x"})
+        dev.exec.assert_not_called()
+
+        parent = {"build.sh": "true\n", "player.py": "print(1)\n"}
+        self.assertFalse(_has_meaningful_change(dict(parent), parent))
+        self.assertFalse(_has_meaningful_change({**parent, "probe/probe.py": "print('dump')\n"}, parent))
+        self.assertTrue(_has_meaningful_change({**parent, "tools/combat.py": "x = 1\n"}, parent))
+        self.assertTrue(_has_meaningful_change(
+            {"build.sh": "true\n", "player.py": "import probe\n", "probe/probe.py": "x = 1\n"},
+            {"build.sh": "true\n", "player.py": "import probe\n"},
+        ))
+
+        truncated = json.loads(bounded_record({"op": "area", "x": 1, "y": 2}, {"tiles": "x" * 10000}, 12.34))
+        self.assertTrue(truncated["truncated"])
+        self.assertEqual(truncated["op"], "area")
+        self.assertEqual(truncated["request"]["op"], "area")
+
+    def test_previous_feedback_compacts_history_and_deduplicates_pairs(self):
+        with tempfile.TemporaryDirectory() as temp, patch("lab.state.DATA", Path(temp)), patch("lab.training.DATA", Path(temp)):
+            store = Store()
+            self.addCleanup(store.db.close)
+            v1 = store.version({"build.sh": "true\n", "player.py": "pass\n"})
+            matches_dir = Path(temp) / "matches"
+            def write_match(mid, arena, purpose, prog, gains, errs=None, ver=None):
+                d = matches_dir / mid
+                d.mkdir(parents=True, exist_ok=True)
+                rec = {
+                    "arena": arena, "purpose": purpose, "outcome": "timeout", "progress": prog,
+                    "enemy_core_damage": 0.0, "enemy_base_damage": 0.0, "wave": 1, "duration": 480.0,
+                    "gains": gains, "requests": {"self": 800, "area": 40}, "action_errors": errs or [],
+                }
+                if ver:
+                    rec["version"] = ver
+                (d / "result.json").write_text(json.dumps(rec))
+
+            gains = {"drills": 8, "smelters": 1, "factories": 0, "units": 0, "silicon": 0, "copper": 100}
+            for idx in (1, 2):
+                write_match(f"oldA{idx}", "A", "comparison", 4.0, gains, [["err", 2]])
+                write_match(f"newA{idx}", "A", "comparison", 4.0, gains, [["e1", 1], ["e2", 1], ["e3", 1]])
+            write_match("oldB1", "B", "comparison", 3.0, gains)
+            write_match("newB1", "B", "comparison", 3.5, {**gains, "units": 2})
+            for idx in (1, 2, 3):
+                write_match(f"p{idx}", "A", "practice", 1.0, gains, ver=v1)
+
+            detail = {
+                "hypothesis": "H" * 600, "change": "C" * 600, "expected": "E" * 600,
+                "training": {
+                    "incumbent": {"games": 3, "mean_progress": 3.667},
+                    "candidate": {"games": 3, "mean_progress": 3.833},
+                    "matches": (["oldA1", "oldA2", "oldB1"], ["newA1", "newA2", "newB1"]),
+                },
+                "practices": ["p1", "p2", "p3"],
+            }
+            allowed = set()
+            fb = previous_feedback(detail, allowed, store)
+            self.assertEqual(len(fb["hypothesis"]), 320)
+            self.assertEqual(len(fb["training"]["pairs"]), 2)  # duplicate A pair collapsed; B kept
+            pair_a = fb["training"]["pairs"][0]
+            self.assertNotIn("requests", pair_a["candidate"])
+            self.assertNotIn("action_errors", pair_a["incumbent"])
+            self.assertEqual(len(pair_a["candidate"]["action_errors"]), 2)
+            self.assertEqual(pair_a["candidate"]["gains"], {"drills": 8, "smelters": 1, "copper": 100})
+            self.assertEqual(len(fb["recent_practice"]), 2)
+            self.assertIn(v1, allowed)
+
+    def test_stuck_repeat_loop_aborts_early_and_rejects_zero_action_probes(self):
+        # Case 1: stuck loop with only a zero-action probe -> aborts at 6 consecutive blocks and raises CandidateError.
+        with tempfile.TemporaryDirectory() as temp, patch("lab.state.DATA", Path(temp)), patch("lab.training.DATA", Path(temp)):
+            store = Store()
+            self.addCleanup(store.db.close)
+            r1, parent = store.begin("standard")
+            state = {"files": dict(store.files(parent))}
+            model_calls = 0
+
+            class FakeWorker:
+                def __init__(self, files, **kw):
+                    self._files = dict(files)
+                def __enter__(self):
+                    return self
+                def __exit__(self, *exc):
+                    pass
+                def snapshot(self):
+                    return dict(state["files"])
+                def build(self):
+                    pass
+
+            def tc(cid, name, args):
+                return {"tool_calls": [{"id": cid, "function": {"name": name, "arguments": json.dumps(args)}}]}
+
+            script = [
+                tc("c1", "write", {"path": "player.py", "content": "# read-only probe\n"}),
+                tc("c2", "practice", {"arena": "A", "seconds": 15}),
+            ] + [tc(f"r{k}", "shell", {"command": "echo stuck"}) for k in range(15)]
+
+            class FakeModel:
+                def completion(self, messages, tools=None):
+                    nonlocal model_calls
+                    reply = script[model_calls]
+                    model_calls += 1
+                    return reply
+
+            def fake_ws(dev, call):
+                if call["tool"] == "write":
+                    state["files"][call["path"]] = call["content"]
+                    return "saved " + call["path"]
+                return "stuck\n"
+
+            def fake_zero_action_practice(dev, model, arena, duration, practices, st):
+                snap = dev.snapshot()
+                ver = st.version(snap)
+                practices.append("m-probe")
+                return {"report": {"outcome": "timeout", "progress": 1.0, "requests": {"catalog": 1, "self": 1}}, "version": ver}
+
+            with patch("lab.training.Worker", FakeWorker), patch("lab.training.workspace_call", fake_ws), \
+                 patch("lab.training.practice", fake_zero_action_practice), redirect_stdout(io.StringIO()):
+                with self.assertRaises(CandidateError) as ctx:
+                    develop(store, FakeModel(), r1, "standard", parent, "ctx", max_steps=17)
+            self.assertIn("stuck in repeated blocked tool-call loop", str(ctx.exception))
+            # 2 initial + 2 unblocked repeats + 6 blocked repeats = 10 calls (aborted 7 steps early!)
+            self.assertEqual(model_calls, 10)
+
+        # Case 2: stuck loop AFTER a passing playable policy -> aborts early and falls back to last_good_files.
+        with tempfile.TemporaryDirectory() as temp, patch("lab.state.DATA", Path(temp)), patch("lab.training.DATA", Path(temp)):
+            store = Store()
+            self.addCleanup(store.db.close)
+            r2, parent = store.begin("standard")
+            seed_build = store.files(parent)["build.sh"]
+            good_files = {"build.sh": seed_build, "player.py": "# real policy\n"}
+            state = {"files": dict(store.files(parent))}
+            model_calls = 0
+
+            class FakeWorker2:
+                def __init__(self, files, **kw):
+                    self._files = dict(files)
+                def __enter__(self):
+                    return self
+                def __exit__(self, *exc):
+                    pass
+                def snapshot(self):
+                    return dict(state["files"])
+                def build(self):
+                    pass
+
+            def tc(cid, name, args):
+                return {"tool_calls": [{"id": cid, "function": {"name": name, "arguments": json.dumps(args)}}]}
+
+            script = [
+                tc("c1", "write", {"path": "player.py", "content": good_files["player.py"]}),
+                tc("c2", "practice", {"arena": "A", "seconds": 60}),
+                tc("c3", "write", {"path": "player.py", "content": "# broken tmp\n"}),
+            ] + [tc(f"r{k}", "shell", {"command": "echo stuck"}) for k in range(15)]
+
+            class FakeModel2:
+                def completion(self, messages, tools=None):
+                    nonlocal model_calls
+                    reply = script[model_calls]
+                    model_calls += 1
+                    return reply
+
+            def fake_ws2(dev, call):
+                if call["tool"] == "write":
+                    state["files"][call["path"]] = call["content"]
+                    return "saved " + call["path"]
+                return "stuck\n"
+
+            def fake_playable_practice(dev, model, arena, duration, practices, st):
+                snap = dev.snapshot()
+                ver = st.version(snap)
+                practices.append("m-good")
+                return {"report": {"outcome": "timeout", "progress": 3.0, "requests": {"self": 10, "build": 5}}, "version": ver}
+
+            with patch("lab.training.Worker", FakeWorker2), patch("lab.training.workspace_call", fake_ws2), \
+                 patch("lab.training.practice", fake_playable_practice), redirect_stdout(io.StringIO()):
+                files, draft = develop(store, FakeModel2(), r2, "standard", parent, "ctx", max_steps=18)
+            self.assertEqual(files, good_files)
+            self.assertIn("aborted stuck repeat loop", draft["submission"])
+            self.assertEqual(model_calls, 11)
 
 
 class ArenaStartupTests(unittest.TestCase):

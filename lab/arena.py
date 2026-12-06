@@ -30,7 +30,8 @@ def bounded_record(request, reply, timestamp):
     entry = {"t": round(timestamp, 2), "request": request, "reply": reply}
     line = json_line(entry)
     if len(line) > 9000:
-        line = json_line({"t": entry["t"], "op": request["op"][:64], "truncated": True, "prefix": line[:8000]})
+        op = request["op"][:64]
+        line = json_line({"t": entry["t"], "op": op, "request": {"op": op}, "truncated": True, "prefix": line[:8000]})
     return line
 # Read-only server instrumentation. The candidate never receives this console or its responses.
 SAMPLE = """

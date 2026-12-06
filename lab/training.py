@@ -4,7 +4,7 @@ import re
 import threading
 
 from .arena import CandidateMatchError, play, prune_matches
-from .common import DATA, MAPS, TRAINING, CandidateError, LabError
+from .common import ACTIONS, DATA, MAPS, TRAINING, CandidateError, LabError
 from .sandbox import Worker, source_id, source_path
 
 # Frozen evaluation policies. Quick has a separate champion and is never mixed with standard.
@@ -93,6 +93,13 @@ DEV_TOOLS = [
 
 WORKSPACE_TOOLS = {"read", "edit", "write", "delete", "shell"}
 
+COMPACT_MARKERS = (
+    "[older write (",
+    "[older edit ",
+    "[older shell command compacted]",
+    "[older tool output compacted;",
+)
+
 
 EDIT_SCRIPT = """
 import json, sys
@@ -161,12 +168,16 @@ def workspace_call(dev, call):
         old, new = call["old"], call["new"]
         if not isinstance(old, str) or not isinstance(new, str):
             raise ValueError("old and new must be strings")
+        if any(m in old or m in new for m in COMPACT_MARKERS):
+            raise ValueError("refused to edit with compaction placeholder text; call read(path=...) to inspect the actual file first")
         return dev.exec(["python3", "-IS", "-c", EDIT_SCRIPT],
                         json.dumps({"path": path, "old": old, "new": new}, ensure_ascii=False))
     elif tool == "write":
         path = source_path(call["path"])
         if not isinstance(call["content"], str) or len(call["content"].encode()) > 160000:
             raise ValueError("invalid source size")
+        if any(m in call["content"] for m in COMPACT_MARKERS):
+            raise ValueError("refused to write compaction placeholder text; call read(path=...) to inspect the actual file first, then write real code")
         return dev.exec(["python3", "-IS", "-c", WRITE_SCRIPT, path], call["content"]).strip()
     elif tool == "delete":
         return dev.exec(["rm", "--", source_path(call["path"])])
@@ -282,19 +293,52 @@ def practice(dev, model, alias, duration, practices, store):
     return feedback
 
 
+def _has_meaningful_change(files, parent):
+    if files == parent:
+        return False
+    non_probe_files = {k: v for k, v in files.items() if not k.startswith("probe/")}
+    non_probe_parent = {k: v for k, v in parent.items() if not k.startswith("probe/")}
+    if non_probe_files != non_probe_parent:
+        return True
+    return bool(re.search(r"\bprobe\b", "\n".join(non_probe_files.values())))
+
+
 def candidate_source(dev, parent):
     files = dev.snapshot()
     if files == parent:
         raise CandidateError("source unchanged")
+    if not _has_meaningful_change(files, parent):
+        raise CandidateError("source unchanged (only unreferenced probe/ files differ)")
     check_general(files)
     with Worker(files) as clean:
         clean.build()
     return files
 
 
+def _history_brief(report, *, include_errors=True):
+    """Compact summary for recent_experiments history; preserves non-zero signals without repetition."""
+    out = {}
+    for k in ("outcome", "progress", "wave", "duration"):
+        if k in report:
+            out[k] = report[k]
+    for k in ("enemy_core_damage", "enemy_base_damage"):
+        if report.get(k):
+            out[k] = report[k]
+    gains = report.get("gains")
+    if isinstance(gains, dict):
+        nonzero = {k: v for k, v in gains.items() if v}
+        if nonzero:
+            out["gains"] = nonzero
+    if include_errors and report.get("action_errors"):
+        out["action_errors"] = report["action_errors"][:2]
+    return out
+
+
 def previous_feedback(detail, allowed, store):
     """Only training games contribute per-game diagnostics to the next developer."""
-    info = {k: detail[k] for k in ("hypothesis", "change", "expected", "reason", "submission") if k in detail}
+    limits = {"hypothesis": 320, "change": 420, "expected": 240, "reason": 240, "submission": 160}
+    info = {k: (detail[k][:limits[k]] if isinstance(detail[k], str) else detail[k])
+            for k in limits if k in detail}
     def report(match_id, purpose):
         path = DATA / "matches" / match_id / "result.json"
         try:
@@ -308,21 +352,30 @@ def previous_feedback(detail, allowed, store):
     if evaluation:
         info["training"] = {name: evaluation[name] for name in ("incumbent", "candidate")}
         games = []
+        seen_pairs = set()
         old_ids, new_ids = evaluation.get("matches", ([], []))
         for old_id, new_id in zip(old_ids, new_ids):
             old, new = report(old_id, "comparison"), report(new_id, "comparison")
             if old and new:
-                games.append({"arena": new["arena"], "incumbent": brief(old), "candidate": brief(new)})
+                sig = (new["arena"], old.get("outcome"), old.get("progress"), new.get("outcome"), new.get("progress"))
+                if sig in seen_pairs:
+                    continue
+                seen_pairs.add(sig)
+                games.append({
+                    "arena": new["arena"],
+                    "incumbent": _history_brief(old, include_errors=False),
+                    "candidate": _history_brief(new, include_errors=True),
+                })
         info["training"]["pairs"] = games
     validation = detail.get("validation")
     if validation:
         # Aggregate validation counts only; never expose validation terrain, coordinates or per-match logs.
         info["validation_summary"] = {name: validation[name] for name in ("incumbent", "candidate") if name in validation}
     trials = []
-    for match_id in detail.get("practices", [])[-3:]:
+    for match_id in detail.get("practices", [])[-2:]:
         game = report(match_id, "practice")
         if game:
-            trials.append({"arena": game["arena"], **brief(game)})
+            trials.append({"arena": game["arena"], **_history_brief(game)})
             if game.get("version") and store.has_version(game["version"]):
                 allowed.add(game["version"])
                 trials[-1]["version"] = game["version"]
@@ -364,7 +417,7 @@ def _compact_tool_call(tc):
     return {**tc, "function": {**fn, "arguments": json.dumps(compacted, ensure_ascii=False)}}
 
 
-def compact_history(messages, keep_recent=10, budget=85000):
+def compact_history(messages, keep_recent=14, budget=85000):
     total = sum(len(str(m.get("content") or "")) + len(str(m.get("tool_calls") or "")) for m in messages)
     if total <= budget or len(messages) <= 2 + keep_recent:
         return
@@ -424,7 +477,7 @@ def develop(store, model, number, profile, parent, context, max_steps):
     parent_files = store.files(parent)
     history = []
     allowed_versions = {parent}
-    for row in store.history(profile, 7):
+    for row in store.history(profile, 6):
         if row["id"] == number:
             continue
         entry = {k: row[k] for k in ("candidate", "status")} | previous_feedback(row["detail"], allowed_versions, store)
@@ -445,8 +498,11 @@ def develop(store, model, number, profile, parent, context, max_steps):
     practices = []
     practiced_pairs = {}
     failed_versions = set()
+    zero_action_versions = set()
     failed_practice_streak = 0
     total_failed_practices = 0
+    blocked_repeat_streak = 0
+    stuck_abort = False
     last_good_files = None
     call_history = []
     directory = DATA / "rounds" / str(number)
@@ -467,6 +523,7 @@ def develop(store, model, number, profile, parent, context, max_steps):
             call_sig = None
             repeat_info = None
             practice_failed = False
+            step_blocked = False
             try:
                 call = model_call(assistant, native)
                 tool = call["tool"]
@@ -475,6 +532,7 @@ def develop(store, model, number, profile, parent, context, max_steps):
                 repeat_info = _detect_repeat_cycle(call_history, call_sig)
                 call_history.append(call_sig)
                 if repeat_info and repeat_info[0] == "block":
+                    step_blocked = True
                     _, period, count = repeat_info
                     if period == 1:
                         raise ValueError(
@@ -499,11 +557,13 @@ def develop(store, model, number, profile, parent, context, max_steps):
                     pair = (cur_ver, call["arena"])
                     prior_runs = practiced_pairs.get(pair, 0)
                     if prior_runs >= 1 and cur_ver in failed_versions:
+                        step_blocked = True
                         raise ValueError(
                             f"blocked duplicate practice: unchanged source {cur_ver[:10]} already failed practice on arena "
                             f"{call['arena']}; fix player.py before practicing again"
                         )
                     if prior_runs >= 2:
+                        step_blocked = True
                         raise ValueError(
                             f"blocked duplicate practice: unchanged source {cur_ver[:10]} already practiced {prior_runs}x "
                             f"on arena {call['arena']}; modify code before practicing again"
@@ -514,12 +574,21 @@ def develop(store, model, number, profile, parent, context, max_steps):
                     if practiced_pairs.get(pair, 0) >= 1:
                         result["note"] = "identical source already practiced on this arena; modify code before practicing again"
                     practiced_pairs[pair] = practiced_pairs.get(pair, 0) + 1
-                    if "error" not in result.get("report", {}):
+                    report = result.get("report", {})
+                    if "error" not in report:
                         failed_versions.discard(result["version"])
                         failed_practice_streak = 0
-                        snap = store.files(result["version"])
-                        if snap != parent_files:
-                            last_good_files = snap
+                        requests = report.get("requests")
+                        performed_action = (not isinstance(requests, dict)) or any(op in ACTIONS for op in requests)
+                        if performed_action:
+                            zero_action_versions.discard(result["version"])
+                            snap = store.files(result["version"])
+                            if _has_meaningful_change(snap, parent_files):
+                                last_good_files = snap
+                        else:
+                            zero_action_versions.add(result["version"])
+                            note = "practice performed no game actions (read-only probe?); replace player.py with a real playable policy before finishing"
+                            result["note"] = f"{result['note']} {note}" if result.get("note") else note
                     else:
                         failed_versions.add(result["version"])
                         failed_practice_streak += 1
@@ -538,6 +607,10 @@ def develop(store, model, number, profile, parent, context, max_steps):
                     call_history.append(None)
                 result = {"error": str(error)[:3500]}
                 print(f"  development feedback: {str(error)[:240]}", flush=True)
+            if step_blocked:
+                blocked_repeat_streak += 1
+            else:
+                blocked_repeat_streak = 0
             trace.write(json.dumps({"step": i+1, "result": result}, ensure_ascii=False)+"\n")
             trace.flush()
             steps_left = max_steps - i - 1
@@ -556,6 +629,11 @@ def develop(store, model, number, profile, parent, context, max_steps):
                 else:
                     warnings.append(f"Repeated identical {period}-step tool-call loop (2 cycles in a row). "
                                     "Change your code or approach instead of repeating the same cycle.")
+            if 3 <= blocked_repeat_streak < 6:
+                warnings.append(
+                    f"Blocked {blocked_repeat_streak} times in a row; this session will abort at 6 consecutive blocks "
+                    "unless you choose a genuinely different action."
+                )
             if practice_failed and (failed_practice_streak >= 3 or (total_failed_practices >= 4 and last_good_files is None)):
                 warnings.append("Multiple practice runs failed with player errors; stop running throwaway probes and edit "
                                 "the real playable policy in /work (the initial champion source is in your first user message).")
@@ -572,10 +650,30 @@ def develop(store, model, number, profile, parent, context, max_steps):
             if native:
                 feedback.update(role="tool", tool_call_id=native["id"])
             messages.append(feedback)
+            if blocked_repeat_streak >= 6:
+                stuck_abort = True
+                print(f"  developer aborting stuck loop after {blocked_repeat_streak} consecutive blocked calls", flush=True)
+                break
+        if stuck_abort:
+            if last_good_files is None:
+                raise CandidateError(
+                    f"development aborted: stuck in repeated blocked tool-call loop ({blocked_repeat_streak}x) "
+                    "without a passing playable candidate"
+                )
+            check_general(last_good_files)
+            with Worker(last_good_files) as clean:
+                clean.build()
+            return last_good_files, {
+                "submission": "aborted stuck repeat loop; fell back to last passing practice snapshot",
+                "practices": practices,
+            }
         try:
             files = candidate_source(dev, parent_files)
-            if source_id(files) in failed_versions:
+            cur_id = source_id(files)
+            if cur_id in failed_versions:
                 raise CandidateError("working tree failed practice")
+            if cur_id in zero_action_versions:
+                raise CandidateError("working tree performed no game actions in practice")
             note = "step limit reached; evaluating the last buildable working tree"
         except (ValueError, CandidateError) as error:
             if last_good_files is None:
