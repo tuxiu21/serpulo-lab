@@ -1,16 +1,20 @@
 import json
 import io
+import os
 import tempfile
+import threading
+import time
 import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from lab.arena import CandidateMatchError, summarize
+from lab.arena import CandidateMatchError, prune_matches, summarize
 from lab.common import CandidateError, LabError
+from lab.model import Model
 from lab.sandbox import check_sources, source_id, source_path
 from lab.state import Store
-from lab.training import check_general, comparison, parse_call, practice, round_once
+from lab.training import check_general, compact_history, compare, comparison, parse_call, practice, round_once
 
 
 def result(arena, outcome="timeout", progress=0):
@@ -59,12 +63,82 @@ class EvaluationTests(unittest.TestCase):
                 comparison([result("A")], [new])
 
     def test_initial_stock_and_preplaced_factories_do_not_count(self):
-        state = dict(drills=13, smelters=3, factories=2, units=1, heavy=0, silicon=1000,
-                     lead=600, copper=1000, enemy_hp=1100, wave=1)
+        state = dict(drills=13, smelters=3, factories=2, reconstructors=0, power_gen=0,
+                     units=1, heavy=0, silicon=1000, graphite=0, titanium=0,
+                     lead=600, copper=1000, enemy_hp=1100, enemy_base_hp=4000, wave=1)
         self.assertEqual(summarize([state, state], "timeout")["progress"], 0)
-        report = summarize([state, dict(state, enemy_hp=550, units=3, heavy=1)], "timeout")
-        self.assertEqual(report["progress"], 58)
-        self.assertEqual(report["outcome"], "timeout")
+        shells = summarize([state, dict(state, drills=14, smelters=4, factories=3)], "timeout")
+        econ = summarize([state, dict(state, drills=14, smelters=4, factories=3, power_gen=60, silicon=1050)], "timeout")
+        one_unit = summarize([state, dict(state, units=2)], "timeout")
+        squad = summarize([state, dict(state, units=8)], "timeout")
+        outer_dmg = summarize([state, dict(state, units=8, enemy_base_hp=2000)], "timeout")
+        core_dmg = summarize([state, dict(state, units=3, heavy=1, enemy_hp=550)], "timeout")
+        self.assertLess(shells["progress"], econ["progress"])
+        self.assertLess(shells["progress"], one_unit["progress"])
+        self.assertLess(one_unit["progress"], squad["progress"])
+        self.assertLess(squad["progress"], outer_dmg["progress"])
+        self.assertLess(outer_dmg["progress"], core_dmg["progress"])
+        self.assertEqual(core_dmg["enemy_core_damage"], 0.5)
+        self.assertEqual(core_dmg["outcome"], "timeout")
+
+    def test_parallel_compare_preserves_order_and_aborts_on_candidate_error(self):
+        with tempfile.TemporaryDirectory() as temp, patch("lab.state.DATA", Path(temp)):
+            store = Store()
+            self.addCleanup(store.db.close)
+            cand = store.version({"player.py": "pass", "build.sh": "true"})
+            seen = []
+            lock = threading.Lock()
+
+            def fake_play(files, alias, seconds, purpose, model, abort=None):
+                is_cand = source_id(files) == cand
+                time.sleep(0.01)
+                with lock:
+                    idx = len(seen)
+                    seen.append((alias, is_cand))
+                return dict(result(alias, progress=5 if is_cand else 1), id=f"m{idx}", seconds=seconds, purpose=purpose)
+
+            with patch("lab.training.play", fake_play), redirect_stdout(io.StringIO()):
+                verdict, info = compare(store, None, 1, (store.seed, cand), ("A", "B"), 60, 2, "comparison", jobs=3)
+            self.assertEqual(verdict, 1)
+            self.assertEqual(info["incumbent"]["games"], 4)
+            self.assertEqual(info["candidate"]["games"], 4)
+            self.assertEqual(len(info["matches"][0]), 4)
+            self.assertEqual(len(info["matches"][1]), 4)
+
+            aborted = threading.Event()
+            started = []
+            def crashing_play(files, alias, seconds, purpose, model, abort=None):
+                with lock:
+                    started.append(alias)
+                if source_id(files) == cand:
+                    time.sleep(0.03)
+                    raise CandidateMatchError("bad-1", "boom")
+                if abort is not None and abort.wait(0.5):
+                    aborted.set()
+                    raise LabError("evaluation aborted")
+                return dict(result(alias, progress=1), id="ok", seconds=seconds, purpose=purpose)
+
+            with patch("lab.training.play", crashing_play), redirect_stdout(io.StringIO()):
+                with self.assertRaises(CandidateMatchError):
+                    compare(store, None, 1, (store.seed, cand), ("A", "B"), 60, 2, "comparison", jobs=3)
+            self.assertTrue(aborted.is_set())
+            self.assertLess(len(started), 8)
+
+    def test_prune_matches_keeps_metadata_and_recent_logs(self):
+        with tempfile.TemporaryDirectory() as temp, patch("lab.arena.DATA", Path(temp)):
+            root = Path(temp) / "matches"
+            for name in ("20260101T000001-aaaaaaaa", "20260101T000002-bbbbbbbb", "20260101T000003-cccccccc"):
+                d = root / name
+                d.mkdir(parents=True)
+                for fn in ("result.json", "meta.json", "samples.json", "events.jsonl", "trace.jsonl", "server.log"):
+                    (d / fn).write_text("{}\n")
+            removed = prune_matches(keep=2)
+            self.assertEqual(removed, 3)
+            old = root / "20260101T000001-aaaaaaaa"
+            self.assertTrue((old / "result.json").is_file())
+            self.assertTrue((old / "samples.json").is_file())
+            self.assertFalse((old / "events.jsonl").exists())
+            self.assertTrue((root / "20260101T000003-cccccccc" / "events.jsonl").is_file())
 
 
 class DeveloperTests(unittest.TestCase):
@@ -74,6 +148,7 @@ class DeveloperTests(unittest.TestCase):
             match.mkdir(parents=True)
             (match / "player.log").write_text("own diagnostic")
             (match / "observations.jsonl").write_text('{"op":"self"}\n')
+            (match / "trace.jsonl").write_text('{"t":1.2,"request":{"op":"build","x":1,"y":1},"reply":{"error":"invalid placement"}}\n')
             dev, ids = Mock(), []
             dev.snapshot.return_value = {"player.py": "pass", "build.sh": "true"}
             with patch("lab.training.play", side_effect=CandidateMatchError("example", "exited early")):
@@ -83,9 +158,30 @@ class DeveloperTests(unittest.TestCase):
             self.assertEqual(ids, ["example"])
             self.assertEqual(response["version"], "practice-version")
             self.assertEqual(response["report"], {"error": "exited early"})
+            self.assertEqual(response["stderr_tail"], "own diagnostic")
+            self.assertEqual(response["failed_actions"][0]["error"], "invalid placement")
             received = {args[0][-1]: args[1] for args, _ in dev.exec.call_args_list}
             self.assertEqual(received[response["player.log"]], "own diagnostic")
             self.assertEqual(received[response["observations.jsonl"]], '{"op":"self"}\n')
+
+    def test_compact_history_and_model_proxy(self):
+        msgs = [{"role": "system", "content": "sys"}, {"role": "user", "content": "init"}]
+        for i in range(14):
+            msgs.append({"role": "assistant", "content": f"step {i}"})
+            msgs.append({"role": "tool", "content": "x" * 6000})
+        compact_history(msgs, keep_recent=4, budget=20000)
+        self.assertIn("compacted", msgs[3]["content"])
+        self.assertEqual(len(msgs[-1]["content"]), 6000)
+
+        with tempfile.TemporaryDirectory() as temp, patch("lab.model.ROOT", Path(temp)):
+            (Path(temp) / "lab.local.json").write_text(json.dumps({
+                "api_key": "k", "endpoint": "https://example.invalid/v1", "model": "m",
+                "proxy": "http://127.0.0.1:7890",
+            }))
+            with patch.dict(os.environ, {}, clear=True):
+                m = Model()
+            self.assertEqual(m.proxy, "http://127.0.0.1:7890")
+            self.assertIsNotNone(m.opener)
 
     def test_text_tool_transports(self):
         expected = {"tool": "read", "path": "player.py"}

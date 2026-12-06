@@ -1,32 +1,38 @@
+import concurrent.futures
 import json
 import re
+import threading
 
-from .arena import CandidateMatchError, play
+from .arena import CandidateMatchError, play, prune_matches
 from .common import DATA, MAPS, TRAINING, CandidateError, LabError
 from .sandbox import Worker, source_path
 
 # Frozen evaluation policies. Quick has a separate champion and is never mixed with standard.
 PROFILES = {"quick": (("B",), 32, 1), "standard": (TRAINING, 480, 2)}
 PROTOCOL = """Import game from sdk. game(op, **args) returns a JSON value or raises ValueError.
-self: own unit {id,type,x,y,hp,maxHp,plans,carry,item,capacity}, core {x,y,items}, width,height,wave,waveSeconds.
-units: optional team,id,offset,limit. buildings: optional team,block,offset,limit. Both return {rows,total}.
+Coordinates: integer tile (x,y), +x=east, +y=north. Rotations 0,1,2,3 = east(+1,0), north(0,+1), west(-1,0), south(0,-1).
+Multi-tile blocks: anchor (x,y) occupies [x+sizeOffset .. x+sizeOffset+size-1] where sizeOffset=-((size-1)//2)
+(size 2 -> x..x+1, y..y+1; size 3 -> x-1..x+1, y-1..y+1; size 4 -> x-1..x+2, y-1..y+2). sizeOffset is returned by block()/building().
+self: own unit {id,type,x,y,hp,maxHp,plans,buildPlans?,carry,item,canMineTier,capacity}, core {x,y,size,sizeOffset,items}, width,height,wave,waveSeconds,fog.
+units: optional team,id,offset,limit(<=256, default 64). buildings: optional team,block,offset,limit(<=256, default 64). Both return {rows,total}; paginate with offset if total>len(rows).
 area(x,y,radius<=12): {tiles:[{x,y,floor,overlay,ore?,block,rot?,anchorX?,anchorY?,solid,team?}]}.
-building(x,y): building or null. Own buildings expose items, progress, payload, front, power, belt contents as applicable.
-catalog(): list ordinary blocks, items, units and readable sensor names. block(name): cost, size, factory plans, capacity.
+building(x,y): building or null. Own buildings expose items, liquids, power(0..1), powerBalance/powerProduced/powerNeeded(per sec), battery, config, progress, producing, payload, front, carried(belt items), linkX/linkY.
+catalog(): list ordinary blocks, items, units and readable sensor names.
+block(name): size, sizeOffset, category, cost, rotate, hasPower/hasItems/hasLiquids, consumePower/powerProduction(per sec), consumeItems/consumeLiquids, craftTime, outputItems/outputLiquid, drillTier, laserRange, bridgeRange, range, ammoItems, plans(UnitFactory), upgrades(Reconstructor).
 sense(fields=[...],x,y) or sense(fields=[...],id=unit_id): ordinary game logic sensor readings for your own entities.
 packets(after=sequence,limit=8): received vanilla RPC bodies (type,seq,base64), including entity/block/state snapshots.
 Under fog only server-filtered entity snapshots are available. Advance using the last seq.
 world(offset=0,length=12000): chunks of the original zlib WorldStream from your own login on fog-free maps.
 Returns {size,offset,next,base64}. Raw map data is for this match only.
 canBuild(x,y,block,rot=0): {valid:bool}.
-move/mine(x,y); build(x,y,block,rot=0); break(x,y); stop(); aim(x,y,shoot=True);
-config(x,y,value=unit or item name or integer); rotate(x,y,clockwise=True);
-withdraw(x,y,item,amount), deposit(x,y) require transfer range. command(x,y,ids=[...],attack=False).
+move/mine(x,y); build(x,y,block,rot=0); break(x,y); stop(); aim(x,y,shoot=True).
+build/break queue up to 128 plans; your unit flies to and builds plans in order. If resources for the head plan are missing, the queue stalls until supplied or cleared with stop().
+config(x,y,value=...): unit/item/liquid name, integer, {"x":tx,"y":ty} (to link power nodes, item bridges, mass drivers), or null (clear).
+rotate(x,y,clockwise=True); withdraw(x,y,item,amount), deposit(x,y) require transfer range.
+command(x,y,ids=[...],attack=False,targetUnit=id?,queue=False): works on any map tile including fog.
 decision(summary) records a short player-facing intent when your plan changes.
 reason(prompt) can ask the host model for text up to 12 times per match. Output uses the same match clock.
-Coordinates are in tiles. Rotations 0,1,2,3 are east,north,west,south. Use on-demand observations.
-Build/mine approach the requested target. Other logistics and elapsed-position history are yours to program.
-Keep player.py running until the judge ends the match. Only SDK messages go to stdout. Debug logs go to stderr.
+Use on-demand observations. Keep player.py running until the judge ends the match. Only SDK messages go to stdout. Debug logs go to stderr.
 Python 3.12, POSIX sh and JDK 21 are installed. Write generated binaries under build/, keep source elsewhere.
 """
 SYSTEM = """You develop and train an autonomous Mindustry player. Win attack games against previously unseen
@@ -36,20 +42,23 @@ write Python or Java helpers, compile and run tests, and play real practice matc
 is your generic source and strategy. No map identity, saved layouts, absolute action coordinates or wave
 scripts tied to a particular map. Keep stored experiment notes generic as well. Temporary per-match locations and planning offsets are allowed. You may
 read only ordinary player observations. The judge uses the stock server at normal speed.
-Choose a concrete, testable weakness yourself. Start with achievable progress when the policy is primitive.
-Working code matters. Use reports and try small experiments before submitting if helpful.
-Practice executes player.py and returns its stderr, sampled player-visible readings and actions in /tmp.
-Reserve a step to submit a changed, working version. Keep one-off diagnostic output in /tmp.
+Engineering approach:
+- Keep code modular (split helpers like map scanning, routing, power, economy, production, combat into clean modules imported by player.py).
+- Prefer the edit tool for targeted changes instead of rewriting entire large files.
+- Choose one concrete, testable bottleneck per round based on recent reports and practice diagnostics (e.g. working conveyors into core, power grid generation & node links, feeding smelters & unit factories, configuring unit production, commanding squads to destroy enemy defenses & cores, scaling up tech tiers).
+- Always test edits with practice before submitting, inspect stderr_tail / failed_actions / gains, fix bugs, and reserve steps to run sh build.sh and call submit cleanly.
+- Practice executes player.py and returns stderr_tail, failed_actions, and full logs in /tmp/last-*. Keep one-off diagnostic output in /tmp.
 Use the supplied native function tools one at a time. If this provider exposes text only,
 send one tool call per turn. To write source code, put WRITE and its path on the
 first line, then the complete literal file on subsequent lines. No JSON escaping or code fences
 are needed. For a shell script use SHELL on the first line and the literal commands below.
 Other tools accept one JSON object. Examples:
-{"tool":"read","path":"player.py"}
+{"tool":"read","path":"player.py","start_line":1,"end_line":120}
+{"tool":"edit","path":"player.py","old":"exact unique text","new":"replacement text"}
 {"tool":"write","path":"tools/routing.py","content":"complete UTF-8 file"}
 {"tool":"delete","path":"obsolete.py"}
 {"tool":"shell","command":"ls -l; sh build.sh"} (inside your disposable working container)
-{"tool":"practice","arena":"A or B","seconds":25} (real match; a temporary action trace is supplied)
+{"tool":"practice","arena":"A or B","seconds":45} (real match; returns report + stderr_tail + /tmp logs)
 {"tool":"read_version","version":"a prior candidate id","path":"player.py"}
 {"tool":"submit","hypothesis":"problem and cause","change":"how this implementation addresses it",
  "expected":"what should improve, measurably"}
@@ -58,14 +67,19 @@ The submit tool freezes the whole text source. If time runs out, the judge tries
 buildable source. Informal practice scores cannot promote a version.
 """
 
-def function(name, description, **fields):
+
+def function(name, description, required=None, **fields):
     types = {key: {"type": dtype} for key, dtype in fields.items()}
+    req = list(fields) if required is None else list(required)
     return {"type": "function", "function": {"name": name, "description": description,
-            "parameters": {"type": "object", "properties": types, "required": list(fields)}}}
+            "parameters": {"type": "object", "properties": types, "required": req}}}
 
 
 DEV_TOOLS = [
-    function("read", "Read a workspace source file", path="string"),
+    function("read", "Read a workspace source file (optionally a 1-based line range)", required=["path"],
+             path="string", start_line="integer", end_line="integer"),
+    function("edit", "Replace one exact unique substring inside an existing UTF-8 source file",
+             path="string", old="string", new="string"),
     function("write", "Create or replace an entire UTF-8 source file", path="string", content="string"),
     function("delete", "Remove a workspace file", path="string"),
     function("shell", "Run a development command in the disposable container", command="string"),
@@ -76,13 +90,62 @@ DEV_TOOLS = [
 ]
 
 
-WORKSPACE_TOOLS = {"read", "write", "delete", "shell"}
+WORKSPACE_TOOLS = {"read", "edit", "write", "delete", "shell"}
+
+
+EDIT_SCRIPT = """
+import json, sys
+from pathlib import Path
+req = json.load(sys.stdin)
+p = Path(req['path'])
+text = p.read_text(encoding='utf-8')
+old, new = req['old'], req['new']
+if not old:
+    raise SystemExit('old text must be non-empty')
+count = text.count(old)
+if count == 0:
+    raise SystemExit('old text not found in ' + req['path'])
+if count > 1:
+    raise SystemExit(f'old text matches {count} places in {req["path"]}; include more context')
+updated = text.replace(old, new, 1)
+if len(updated.encode('utf-8')) > 160000:
+    raise SystemExit('updated file exceeds 160 kB limit')
+p.write_text(updated, encoding='utf-8')
+print(f'edited {req["path"]} ({len(updated.splitlines())} lines)')
+"""
+
+
+READ_SCRIPT = """
+import sys
+from pathlib import Path
+p = Path(sys.argv[1])
+lines = p.read_text(encoding='utf-8').splitlines(keepends=True)
+total = len(lines)
+start = max(1, int(sys.argv[2])) if len(sys.argv) > 2 and sys.argv[2] else 1
+end = min(total, int(sys.argv[3])) if len(sys.argv) > 3 and sys.argv[3] else total
+chunk = ''.join(f'{i}: {lines[i-1]}' for i in range(start, end + 1))
+if len(chunk) > 20000:
+    chunk = chunk[:20000] + f'\\n[truncated; file has {total} lines, use start_line/end_line]'
+sys.stdout.write(chunk)
+"""
 
 
 def workspace_call(dev, call):
     tool = call["tool"]
     if tool == "read":
-        return dev.exec(["cat", "--", source_path(call["path"])])
+        path = source_path(call["path"])
+        start = str(int(call["start_line"])) if call.get("start_line") is not None else ""
+        end = str(int(call["end_line"])) if call.get("end_line") is not None else ""
+        if start or end:
+            return dev.exec(["python3", "-IS", "-c", READ_SCRIPT, path, start, end], limit=24_000)
+        return dev.exec(["cat", "--", path], limit=24_000)
+    elif tool == "edit":
+        path = source_path(call["path"])
+        old, new = call["old"], call["new"]
+        if not isinstance(old, str) or not isinstance(new, str):
+            raise ValueError("old and new must be strings")
+        return dev.exec(["python3", "-IS", "-c", EDIT_SCRIPT],
+                        json.dumps({"path": path, "old": old, "new": new}, ensure_ascii=False))
     elif tool == "write":
         path = source_path(call["path"])
         if not isinstance(call["content"], str) or len(call["content"].encode()) > 160000:
@@ -100,13 +163,20 @@ def workspace_call(dev, call):
 def model_call(assistant, native):
     if native:
         params = native["function"]["arguments"]
-        return {**(json.loads(params) if isinstance(params, str) else params), "tool": native["function"]["name"]}
+        try:
+            parsed = json.loads(params) if isinstance(params, str) else params
+        except ValueError as exc:
+            raise ValueError(f"invalid tool JSON (if output was truncated, use edit or smaller modules): {exc}") from exc
+        if not isinstance(parsed, dict):
+            raise ValueError("tool arguments must decode to an object")
+        return {**parsed, "tool": native["function"]["name"]}
     return parse_call(assistant["content"])
 
 
 def brief(report):
     # No terrain, map identity, raw coordinates or validation observations in persistent developer feedback.
-    return {k: report[k] for k in ("outcome", "enemy_core_damage", "progress", "gains", "wave", "duration", "requests", "action_errors")
+    return {k: report[k] for k in ("outcome", "enemy_core_damage", "enemy_base_damage", "progress",
+                                   "gains", "wave", "duration", "requests", "action_errors")
             if k in report}
 
 
@@ -156,6 +226,7 @@ def practice(dev, model, alias, duration, practices, store):
     practices.append(match_id)
     directory = DATA / "matches" / match_id
     feedback = {"report": result, "version": version}
+    tails = {}
     for source, destination in (("trace.jsonl", "last-actions.jsonl"),
                                 ("observations.jsonl", "last-observations.jsonl"), ("player.log", "last-player.log")):
         path = directory / source
@@ -166,9 +237,24 @@ def practice(dev, model, alias, duration, practices, store):
                     file.seek(-48000, 2)
                     file.readline()
                 tail = file.read(48000)
+        text = tail.decode(errors="replace")
+        tails[source] = text
         target = "/tmp/" + destination
-        dev.exec(["sh", "-c", 'cat > "$1"', "sh", target], tail.decode(errors="replace"))
+        dev.exec(["sh", "-c", 'cat > "$1"', "sh", target], text)
         feedback[source] = target
+    if tails.get("player.log", "").strip():
+        feedback["stderr_tail"] = tails["player.log"][-2400:]
+    failed = []
+    for line in tails.get("trace.jsonl", "").splitlines():
+        try:
+            entry = json.loads(line)
+        except ValueError:
+            continue
+        reply = entry.get("reply")
+        if isinstance(reply, dict) and "error" in reply:
+            failed.append({"t": entry.get("t"), "request": entry.get("request"), "error": reply["error"]})
+    if failed:
+        feedback["failed_actions"] = failed[-6:]
     return feedback
 
 
@@ -204,6 +290,10 @@ def previous_feedback(detail, allowed, store):
             if old and new:
                 games.append({"arena": new["arena"], "incumbent": brief(old), "candidate": brief(new)})
         info["training"]["pairs"] = games
+    validation = detail.get("validation")
+    if validation:
+        # Aggregate validation counts only; never expose validation terrain, coordinates or per-match logs.
+        info["validation_summary"] = {name: validation[name] for name in ("incumbent", "candidate") if name in validation}
     trials = []
     for match_id in detail.get("practices", [])[-3:]:
         game = report(match_id, "practice")
@@ -217,6 +307,35 @@ def previous_feedback(detail, allowed, store):
     return info
 
 
+def compact_history(messages, keep_recent=10, budget=85000):
+    total = sum(len(str(m.get("content") or "")) for m in messages)
+    if total <= budget or len(messages) <= 2 + keep_recent:
+        return
+    for msg in messages[2:-keep_recent]:
+        content = msg.get("content")
+        if msg.get("role") in ("tool", "user") and isinstance(content, str) and len(content) > 1200:
+            msg["content"] = content[:900] + "\n...[older tool output compacted; re-read file if needed]"
+
+
+def initial_workspace_summary(parent_files):
+    manifest = {name: {"lines": len(text.splitlines()), "bytes": len(text.encode())}
+                for name, text in sorted(parent_files.items())}
+    inline = {}
+    budget = 24000
+    ordered = [n for n in ("build.sh", "player.py") if n in parent_files] + [
+        n for n in sorted(parent_files) if n not in ("build.sh", "player.py")
+    ]
+    for name in ordered:
+        text = parent_files[name]
+        if len(text) <= budget:
+            inline[name] = text
+            budget -= len(text)
+        elif name == "player.py":
+            inline[name] = text[:18000] + "\n# [truncated; use read with start_line/end_line]"
+            budget = 0
+    return manifest, inline
+
+
 def develop(store, model, number, profile, parent, context, max_steps):
     parent_files = store.files(parent)
     history = []
@@ -228,17 +347,22 @@ def develop(store, model, number, profile, parent, context, max_steps):
             allowed_versions.add(row["candidate"])
         history.append({k: row[k] for k in ("candidate", "status")} |
                        previous_feedback(row["detail"], allowed_versions, store))
+    manifest, inline_sources = initial_workspace_summary(parent_files)
     messages = [
         {"role": "system", "content": SYSTEM + "\n" + PROTOCOL},
-        {"role": "user", "content": json.dumps({"champion": parent, "entrypoint": parent_files["player.py"][:18000],
-              "files": list(parent_files), "recent_experiments": history, "practice_reference": context,
-              "steps_available": max_steps}, ensure_ascii=False)},
+        {"role": "user", "content": json.dumps({
+            "champion": parent, "files": manifest, "sources": inline_sources,
+            "recent_experiments": history, "practice_reference": context,
+            "steps_available": max_steps,
+        }, ensure_ascii=False)},
     ]
     practices = []
+    last_good_files = None
     directory = DATA / "rounds" / str(number)
     directory.mkdir(parents=True, exist_ok=True)
     with Worker(parent_files) as dev, (directory / "developer.jsonl").open("a") as trace:
         for i in range(max_steps):
+            compact_history(messages)
             response = model.completion(messages, tools=DEV_TOOLS)
             native = (response.get("tool_calls") or [None])[0]
             assistant = {"role": "assistant", "content": response.get("content") or ""}
@@ -264,6 +388,10 @@ def develop(store, model, number, profile, parent, context, max_steps):
                     duration = max(10, min(600, int(call.get("seconds", 35))))
                     result = practice(dev, model, call["arena"], duration, practices, store)
                     allowed_versions.add(result["version"])
+                    if "error" not in result.get("report", {}):
+                        snap = store.files(result["version"])
+                        if snap != parent_files:
+                            last_good_files = snap
                 elif tool == "submit":
                     summary = {k: str(call[k])[:1400] for k in ("hypothesis", "change", "expected")}
                     check_general(summary)
@@ -284,10 +412,16 @@ def develop(store, model, number, profile, parent, context, max_steps):
             messages.append(feedback)
         try:
             files = candidate_source(dev, parent_files)
+            note = "step limit reached; evaluating the last buildable working tree"
         except (ValueError, CandidateError) as error:
-            raise CandidateError(f"development budget finished: {error}") from error
-        return files, {"submission": "step limit reached; evaluating the last buildable working tree",
-                       "practices": practices}
+            if last_good_files is None:
+                raise CandidateError(f"development budget finished: {error}") from error
+            check_general(last_good_files)
+            with Worker(last_good_files) as clean:
+                clean.build()
+            files = last_good_files
+            note = "step limit reached; fell back to last passing practice snapshot"
+        return files, {"submission": note, "practices": practices}
 
 
 def check_general(files):
@@ -327,22 +461,67 @@ def comparison(incumbent, candidate):
     return (new > old) - (new < old), scores
 
 
-def compare(store, model, number, versions, arenas, seconds, repeats, purpose):
-    reports = [[], []]
+def compare(store, model, number, versions, arenas, seconds, repeats, purpose, jobs=1):
+    sources = (store.files(versions[0]), store.files(versions[1]))
+    schedule = []
     for repeat in range(repeats):
         for index, alias in enumerate(arenas):
+            slot = repeat * len(arenas) + index
             order = (0, 1) if (number+repeat+index) % 2 == 0 else (1, 0)
             for side in order:
-                report = play(store.files(versions[side]), alias, seconds, purpose, model)
-                reports[side].append(report)
+                schedule.append((slot, alias, side))
+    total_slots = repeats * len(arenas)
+    reports = [[None] * total_slots, [None] * total_slots]
+    if jobs <= 1:
+        for slot, alias, side in schedule:
+            report = play(sources[side], alias, seconds, purpose, model)
+            reports[side][slot] = report
+            print(f"  {purpose} {alias} {versions[side][:10]}: {report['outcome']} "
+                  f"progress={report['progress']} match={report['id']}", flush=True)
+    else:
+        abort = threading.Event()
+        print_lock = threading.Lock()
+        def run_one(item):
+            slot, alias, side = item
+            if abort.is_set():
+                return None
+            try:
+                report = play(sources[side], alias, seconds, purpose, model, abort=abort)
+            except CandidateError:
+                abort.set()
+                raise
+            with print_lock:
                 print(f"  {purpose} {alias} {versions[side][:10]}: {report['outcome']} "
                       f"progress={report['progress']} match={report['id']}", flush=True)
+            return slot, side, report
+        first_candidate_err = None
+        first_other_err = None
+        with concurrent.futures.ThreadPoolExecutor(max_workers=min(jobs, len(schedule))) as pool:
+            futures = [pool.submit(run_one, item) for item in schedule]
+            for fut in concurrent.futures.as_completed(futures):
+                try:
+                    res = fut.result()
+                    if res is not None:
+                        slot, side, report = res
+                        reports[side][slot] = report
+                except CandidateError as exc:
+                    if first_candidate_err is None:
+                        first_candidate_err = exc
+                    abort.set()
+                except BaseException as exc:
+                    if first_other_err is None:
+                        first_other_err = exc
+                    abort.set()
+        if first_candidate_err is not None:
+            raise first_candidate_err
+        if first_other_err is not None:
+            raise first_other_err
     verdict, summaries = comparison(*reports)
     return verdict, {"incumbent": summaries[0], "candidate": summaries[1],
                      "matches": [[r["id"] for r in side] for side in reports]}
 
 
-def round_once(store, model, profile, max_steps):
+def round_once(store, model, profile, max_steps, jobs=1):
     number, parent = store.begin(profile)
     detail = {}
     before = (model.calls, model.input_tokens, model.output_tokens)
@@ -351,6 +530,7 @@ def round_once(store, model, profile, max_steps):
         detail["llm"] = dict(zip(("calls", "input_tokens", "output_tokens"),
                                   (a-b for a,b in zip((model.calls,model.input_tokens,model.output_tokens), before))))
         store.finish(number, status, detail)
+        prune_matches()
         print(f"round {number}: {status} | {detail.get('reason', '')}", flush=True)
         return status
     print(f"round {number} ({profile}), parent {parent}", flush=True)
@@ -369,13 +549,13 @@ def round_once(store, model, profile, max_steps):
         store.stage(number, candidate, detail)
         arenas, seconds, repeats = PROFILES[profile]
         improvement, detail["training"] = compare(store, model, number, (parent, candidate),
-                                                   arenas, seconds, repeats, "comparison")
+                                                   arenas, seconds, repeats, "comparison", jobs=jobs)
         if improvement <= 0:
             detail["reason"] = "Candidate did not improve the matched comparison"
             return finish("rejected")
         if profile == "standard":
             validation, detail["validation"] = compare(store, model, number, (parent, candidate),
-                                                        ("V",), seconds, repeats, "validation")
+                                                        ("V",), seconds, repeats, "validation", jobs=jobs)
             if validation < 0:
                 detail["reason"] = "Candidate regressed in independent validation"
                 return finish("rejected")

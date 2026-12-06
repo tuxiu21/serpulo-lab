@@ -1,6 +1,7 @@
 """The controller owns the stock server console. The player receives only network observations."""
 import contextlib
 import json
+import math
 import re
 import threading
 import time
@@ -13,6 +14,9 @@ from .events import Events, compact as json_line
 from .sandbox import DEBUG_OWNER, OWNER, Channel, Worker, docker_name, isolation, publish_game, remove, source_id
 
 ANSI = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+_LIVE_LOCK = threading.Lock()
+_LIVE_MATCHES = {}
+PRUNE_LOGS = ("events.jsonl", "trace.jsonl", "observations.jsonl", "client.log", "server.log", "player.log")
 
 
 class CandidateMatchError(CandidateError):
@@ -32,15 +36,38 @@ SAMPLE = """
 (function(){
  var own=Vars.state.rules.defaultTeam, enemy=Vars.state.rules.waveTeam;
  function hp(t){var cores=t.cores(), value=0; for(var i=0;i<cores.size;i++) value+=cores.get(i).health; return Math.round(value);}
- function blocks(b){return own.data().getBuildings(b).size;}
+ var blds=own.data().buildings, drills=0, smelters=0, factories=0, reconstructors=0, powerGen=0, seenG={};
+ for(var i=0;i<blds.size;i++){
+  var b=blds.get(i), blk=b.block;
+  if(blk instanceof Packages.mindustry.world.blocks.production.Drill) drills++;
+  if(blk==Blocks.siliconSmelter||blk==Blocks.siliconCrucible) smelters++;
+  if(blk instanceof Packages.mindustry.world.blocks.units.UnitFactory) factories++;
+  if(blk instanceof Packages.mindustry.world.blocks.units.Reconstructor){factories++; reconstructors++;}
+  if(b.power!=null && b.power.graph!=null){
+   var gid=b.power.graph.getID();
+   if(!seenG[gid]){seenG[gid]=1; powerGen+=b.power.graph.getLastPowerProduced()*60;}
+  }
+ }
+ var eb=enemy.data().buildings, enemyBaseHp=0;
+ for(var i=0;i<eb.size;i++){
+  var e=eb.get(i);
+  if(!(e.block instanceof Packages.mindustry.world.blocks.storage.CoreBlock)) enemyBaseHp+=e.health;
+ }
  var units=0, heavy=0, admins=0;
  Groups.player.each(cons(p=>{if(p.admin) admins++;}));
- Groups.unit.each(cons(u=>{if(u.team==own && !u.spawnedByCore){units++; if(u.type==UnitTypes.mace||u.type==UnitTypes.horizon) heavy++;}}));
+ Groups.unit.each(cons(u=>{
+  if(u.team==own && !u.spawnedByCore){
+   units++;
+   if(u.type!=UnitTypes.dagger&&u.type!=UnitTypes.crawler&&u.type!=UnitTypes.nova&&u.type!=UnitTypes.flare&&u.type!=UnitTypes.mono&&u.type!=UnitTypes.risso) heavy++;
+  }
+ }));
  return JSON.stringify({team:Number(own.id), players:Groups.player.size(), admins:admins,
  strict:Vars.netServer.admins.isStrict(), attack:Vars.state.rules.attackMode, wave:Vars.state.wave,
- own_hp:hp(own), enemy_hp:hp(enemy), copper:own.items().get(Items.copper), lead:own.items().get(Items.lead),
- silicon:own.items().get(Items.silicon), drills:blocks(Blocks.mechanicalDrill)+blocks(Blocks.pneumaticDrill),
- smelters:blocks(Blocks.siliconSmelter), factories:blocks(Blocks.groundFactory)+blocks(Blocks.airFactory),
+ own_hp:hp(own), enemy_hp:hp(enemy), enemy_base_hp:Math.round(enemyBaseHp),
+ copper:own.items().get(Items.copper), lead:own.items().get(Items.lead),
+ graphite:own.items().get(Items.graphite), silicon:own.items().get(Items.silicon),
+ titanium:own.items().get(Items.titanium), power_gen:Math.round(powerGen),
+ drills:drills, smelters:smelters, factories:factories, reconstructors:reconstructors,
  units:units, heavy:heavy});
 })()
 """.replace("\n", " ")
@@ -135,15 +162,59 @@ class Arena:
 def summarize(samples, outcome):
     initial, final = samples[0], samples[-1]
     def gain(name):
-        return max(0, max(s[name] for s in samples) - initial[name])
+        base = initial.get(name, 0)
+        return max(0, max(s.get(name, base) for s in samples) - base)
     damage = max(0, initial["enemy_hp"] - min(s["enemy_hp"] for s in samples)) / max(1, initial["enemy_hp"])
-    milestones = {k: gain(k) for k in ("drills", "smelters", "factories", "units", "heavy", "silicon", "lead", "copper")}
-    # Score bounded milestones once. Repeatedly building or issuing orders cannot farm points.
-    progress = round(100 * damage + 5 * (gain("heavy") > 0) + 3 * (gain("units") > 0)
-                     + 2 * (gain("factories") > 0) + (gain("smelters") > 0)
-                     + (gain("drills") > 0) + 0.5 * (gain("silicon") > 0), 3)
-    return {"outcome": outcome, "enemy_core_damage": round(damage, 4), "progress": progress,
+    base_init = initial.get("enemy_base_hp", 0)
+    base_damage = (max(0, base_init - min(s.get("enemy_base_hp", base_init) for s in samples)) / base_init) if base_init > 0 else 0.0
+    milestones = {k: gain(k) for k in ("drills", "smelters", "factories", "reconstructors", "power_gen",
+                                       "units", "heavy", "silicon", "graphite", "titanium", "lead", "copper")}
+    # Bounded, anti-gaming gradient: core damage (0..100) + enemy structure damage (0..25)
+    # dominate army strength (0..14), which dominates real economy/power/infrastructure (0..4.5).
+    unit_score = (3.0 if milestones["units"] > 0 else 0.0) + 3.0 * min(1.0, math.log1p(milestones["units"]) / math.log1p(12))
+    heavy_score = (5.0 if milestones["heavy"] > 0 else 0.0) + 3.0 * min(1.0, math.log1p(milestones["heavy"]) / math.log1p(6))
+    econ_score = (1.0 * (milestones["factories"] > 0) + 0.5 * (milestones["smelters"] > 0)
+                  + 0.5 * (milestones["drills"] > 0) + 1.0 * (milestones["power_gen"] > 0)
+                  + 1.0 * (milestones["silicon"] > 0) + 0.5 * (milestones["graphite"] > 0))
+    progress = round(100.0 * damage + 25.0 * base_damage + unit_score + heavy_score + econ_score, 3)
+    return {"outcome": outcome, "enemy_core_damage": round(damage, 4),
+            "enemy_base_damage": round(base_damage, 4), "progress": progress,
             "gains": milestones, "wave": final["wave"]}
+
+
+def prune_matches(keep=200):
+    root = DATA / "matches"
+    if not root.is_dir():
+        return 0
+    dirs = sorted((p for p in root.iterdir() if p.is_dir()), key=lambda p: p.name, reverse=True)
+    pruned = 0
+    for directory in dirs[keep:]:
+        for name in PRUNE_LOGS:
+            path = directory / name
+            if path.is_file():
+                try:
+                    path.unlink()
+                    pruned += 1
+                except OSError:
+                    pass
+    return pruned
+
+
+def _write_live(data_dir):
+    live = data_dir / "live.json"
+    active = [rec for (root, _), rec in _LIVE_MATCHES.items() if root == data_dir]
+    if not active:
+        live.unlink(missing_ok=True)
+        return
+    primary = dict(active[0])
+    if len(active) > 1:
+        primary["active_matches"] = [
+            {k: m[k] for k in ("id", "arena", "purpose", "phase", "t", "seconds", "wave", "requests") if k in m}
+            for m in active
+        ]
+    staging = data_dir / f"live.{threading.get_ident()}.tmp"
+    staging.write_text(json_line(primary))
+    staging.replace(live)
 
 
 @contextlib.contextmanager
@@ -226,12 +297,11 @@ class Policy:
         return q, reply
 
 
-def play(files, alias, seconds, purpose, model=None):
+def play(files, alias, seconds, purpose, model=None, abort=None):
+    data_dir = DATA
     match_id = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S") + "-" + uuid.uuid4().hex[:8]
-    directory = DATA / "matches" / match_id
+    directory = data_dir / "matches" / match_id
     directory.mkdir(parents=True)
-    live = DATA / "live.json"
-    staging = DATA / "live.tmp"
     metadata = {"id": match_id, "arena": alias, "purpose": purpose, "seconds": seconds,
                 "version": source_id(files), "server_sha256": JAR_SHA,
                 "model": model.model if model else None, "source": "stock-server", "strict": True, "speed": 1}
@@ -253,13 +323,16 @@ def play(files, alias, seconds, purpose, model=None):
             record["decision"] = broker.decision
         if samples:
             record.update({key: samples[-1][key] for key in ("t", "players", "wave", "own_hp", "enemy_hp")})
-        staging.write_text(json_line(record))
-        staging.replace(live)
+        with _LIVE_LOCK:
+            _LIVE_MATCHES[(data_dir, match_id)] = record
+            _write_live(data_dir)
 
     try:
         (directory / "meta.json").write_text(json_line(metadata))
         publish("starting")
         with Events(directory) as events, built_player(files) as worker, contextlib.ExitStack() as stack:
+            if abort and abort.is_set():
+                raise LabError("evaluation aborted")
             arena = stack.enter_context(Arena(alias, directory))
             initial = arena.sample()
             if initial["players"] != 1 or initial["own_hp"] <= 0 or initial["enemy_hp"] <= 0:
@@ -279,6 +352,8 @@ def play(files, alias, seconds, purpose, model=None):
             publish("playing")
             outcome = "timeout"
             while True:
+                if abort and abort.is_set():
+                    raise LabError("evaluation aborted")
                 now = time.monotonic()
                 if now >= next_sample or now >= end:
                     snap = arena.sample()
@@ -322,8 +397,9 @@ def play(files, alias, seconds, purpose, model=None):
             raise CandidateMatchError(match_id, exc) from exc
         raise
     finally:
-        live.unlink(missing_ok=True)
-        staging.unlink(missing_ok=True)
+        with _LIVE_LOCK:
+            _LIVE_MATCHES.pop((data_dir, match_id), None)
+            _write_live(data_dir)
         if recent_actions:
             with (directory / "trace.jsonl").open("a") as trace:
                 trace.write(json_line({"omitted_actions": overflow_actions - len(recent_actions)}) + "\n")

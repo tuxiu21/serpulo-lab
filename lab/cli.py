@@ -1,4 +1,5 @@
 import argparse
+import concurrent.futures
 import hashlib
 import json
 import os
@@ -6,6 +7,7 @@ import signal
 import subprocess
 import sys
 import time
+import traceback
 import urllib.request
 
 from .arena import play
@@ -53,7 +55,8 @@ def show_status(store):
     except FileNotFoundError:
         snapshot = None
     if snapshot:
-        rows.append(f"match={snapshot['id']} {snapshot['purpose']} {snapshot['phase']} "
+        extra = f" (+{len(snapshot['active_matches'])-1} parallel)" if len(snapshot.get("active_matches", [])) > 1 else ""
+        rows.append(f"match={snapshot['id']}{extra} {snapshot['purpose']} {snapshot['phase']} "
                     f"{snapshot.get('t', 0):.0f}/{snapshot['seconds']}s; wave={snapshot.get('wave', '-')} "
                     f"players={snapshot.get('players', '-')} requests={snapshot['requests']} "
                     f"last={snapshot.get('latest_op') or '-'} action={snapshot.get('latest_action') or '-'}")
@@ -78,13 +81,15 @@ def main():
     runs = train.add_mutually_exclusive_group()
     runs.add_argument("--rounds", type=int, default=1)
     runs.add_argument("--forever", action="store_true")
-    train.add_argument("--steps", type=int, default=14, help="development tool calls per round")
+    train.add_argument("--steps", type=int, default=28, help="development tool calls per round")
+    train.add_argument("--jobs", type=int, default=1, help="parallel evaluation matches (1-8)")
     practice = sub.add_parser("practice")
     practice.add_argument("--arena", choices=TRAINING, default="A")
     practice.add_argument("--seconds", type=int, default=40)
     practice.add_argument("--version", help="defaults to the selected profile champion")
     audit = sub.add_parser("audit")
     audit.add_argument("--repeats", type=int, default=3)
+    audit.add_argument("--jobs", type=int, default=1, help="parallel audit matches (1-8)")
     rollback = sub.add_parser("rollback")
     rollback.add_argument("--to", metavar="VERSION")
     debug = sub.add_parser("debug", help="open the local debug window and training broadcast")
@@ -104,10 +109,10 @@ def main():
         with exclusive("debug"):
             serve(args)
         return
-    if args.action == "train" and (args.rounds < 1 or args.steps < 1):
-        parser.error("rounds and steps must be positive")
-    if args.action == "practice" and args.seconds < 1 or args.action == "audit" and args.repeats < 1:
-        parser.error("seconds and repeats must be positive")
+    if args.action == "train" and (args.rounds < 1 or args.steps < 1 or not 1 <= args.jobs <= 8):
+        parser.error("rounds and steps must be positive, and jobs must be between 1 and 8")
+    if args.action == "practice" and args.seconds < 1 or args.action == "audit" and (args.repeats < 1 or not 1 <= args.jobs <= 8):
+        parser.error("seconds and repeats must be positive, and jobs must be between 1 and 8")
     if args.action == "setup":
         with exclusive():
             setup()
@@ -162,20 +167,32 @@ def main():
         model = Model()
         if args.action == "audit":
             version = store.champion("standard")
-            for _ in range(args.repeats):
-                print(json.dumps(play(store.files(version), "H", 900, "blind-audit", model), indent=2), flush=True)
+            files = store.files(version)
+            if args.jobs <= 1:
+                for _ in range(args.repeats):
+                    print(json.dumps(play(files, "H", 900, "blind-audit", model), indent=2), flush=True)
+            else:
+                with concurrent.futures.ThreadPoolExecutor(max_workers=min(args.jobs, args.repeats)) as pool:
+                    futures = [pool.submit(play, files, "H", 900, "blind-audit", model) for _ in range(args.repeats)]
+                    for fut in concurrent.futures.as_completed(futures):
+                        print(json.dumps(fut.result(), indent=2), flush=True)
             return
         count = 0
+        consecutive_errors = 0
         while args.forever or count < args.rounds:
             count += 1
             try:
                 cleanup()
-                round_once(store, model, args.profile, args.steps)
-            except (OSError, EOFError, LabError, subprocess.SubprocessError) as exc:
+                round_once(store, model, args.profile, args.steps, jobs=args.jobs)
+                consecutive_errors = 0
+            except Exception as exc:
                 if not args.forever:
                     raise
-                print(f"Controller problem: {exc}. Retrying from the committed champion in 30s.", flush=True)
-                time.sleep(30)
+                consecutive_errors += 1
+                wait = min(300, 30 * consecutive_errors)
+                print(f"Controller problem ({type(exc).__name__}): {exc}. Retrying from the committed champion in {wait}s.", flush=True)
+                traceback.print_exc(file=sys.stderr)
+                time.sleep(wait)
 
 
 def entrypoint():

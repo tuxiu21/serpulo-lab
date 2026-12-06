@@ -9,9 +9,10 @@ from pathlib import Path
 from unittest.mock import patch
 
 from lab.arena import Arena
+from lab.common import CandidateError
 from lab.sandbox import Worker
 from lab.state import Store, exclusive
-from lab.training import practice, previous_feedback
+from lab.training import practice, previous_feedback, workspace_call
 
 
 @unittest.skipUnless(os.environ.get("SERPULO_TEST_GAME") == "1", "requires the built game image")
@@ -31,14 +32,20 @@ while True:
                 store, matches = Store(), []
                 try:
                     with Worker(files) as dev:
+                        out = workspace_call(dev, {"tool": "edit", "path": "player.py",
+                                                   "old": "time.sleep(0.25)", "new": "time.sleep(0.2)"})
+                        self.assertIn("edited player.py", out)
+                        with self.assertRaises(CandidateError):
+                            workspace_call(dev, {"tool": "edit", "path": "player.py", "old": "nonexistent", "new": "x"})
                         feedback = practice(dev, None, "A", 3, matches, store)
+                        self.assertIn("spawned ", feedback.get("stderr_tail", ""))
                         self.assertIn("spawned ", dev.exec(["cat", feedback["player.log"]]))
                         self.assertIn("packets", dev.exec(["cat", feedback["observations.jsonl"]]))
                     allowed = set()
                     notes = previous_feedback({"practices": matches}, allowed, store)
                     self.assertIn(feedback["version"], allowed)
                     self.assertEqual(notes["recent_practice"][0]["version"], feedback["version"])
-                    self.assertEqual(store.files(feedback["version"]), files)
+                    self.assertIn("time.sleep(0.2)", store.files(feedback["version"])["player.py"])
                     self.assertGreater(feedback["report"]["requests"]["packets"], 0)
                     self.assertEqual(store.champion("standard"), store.seed)
                 finally:
@@ -59,6 +66,15 @@ while True:
             self.assertEqual(buildings["tiles"][0]["block"], core["block"])
             self.assertIn("health", arena.call({"op": "catalog"})["sensors"])
             self.assertTrue(arena.call({"op": "block", "name": "ground-factory"})["plans"])
+            smelter = arena.call({"op": "block", "name": "silicon-smelter"})
+            self.assertEqual(smelter["sizeOffset"], 0)
+            self.assertGreater(smelter["consumePower"], 0)
+            self.assertIn("coal", smelter["consumeItems"])
+            self.assertIn("silicon", smelter["outputItems"])
+            rec = arena.call({"op": "block", "name": "additive-reconstructor"})
+            self.assertTrue(rec["upgrades"])
+            self.assertIn("enemy_base_hp", initial)
+            self.assertIn("power_gen", initial)
             stream = arena.call({"op": "world", "length": 128})
             if state["fog"]:
                 self.assertIn("error", stream)

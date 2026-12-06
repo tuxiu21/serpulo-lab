@@ -1,5 +1,6 @@
 package lab;
 
+import arc.math.geom.Point2;
 import arc.math.geom.Vec2;
 import arc.struct.IntSeq;
 import arc.util.serialization.Jval;
@@ -11,14 +12,25 @@ import mindustry.logic.LAccess;
 import mindustry.logic.Senseable;
 import mindustry.type.*;
 import mindustry.world.*;
+import mindustry.world.blocks.defense.turrets.BaseTurret;
+import mindustry.world.blocks.defense.turrets.ItemTurret;
 import mindustry.world.blocks.distribution.Conveyor.ConveyorBuild;
+import mindustry.world.blocks.distribution.ItemBridge;
 import mindustry.world.blocks.distribution.ItemBridge.ItemBridgeBuild;
 import mindustry.world.blocks.payloads.UnitPayload;
+import mindustry.world.blocks.power.PowerGenerator;
+import mindustry.world.blocks.power.PowerNode;
+import mindustry.world.blocks.production.Drill;
+import mindustry.world.blocks.production.GenericCrafter;
 import mindustry.world.blocks.production.GenericCrafter.GenericCrafterBuild;
+import mindustry.world.blocks.units.Reconstructor;
 import mindustry.world.blocks.units.UnitBlock.UnitBuild;
 import mindustry.world.blocks.units.UnitFactory;
 import mindustry.world.blocks.units.UnitFactory.UnitFactoryBuild;
 import mindustry.world.blocks.units.Reconstructor.ReconstructorBuild;
+import mindustry.world.consumers.Consume;
+import mindustry.world.consumers.ConsumeItems;
+import mindustry.world.consumers.ConsumeLiquid;
 
 import static mindustry.Vars.*;
 import static arc.util.serialization.Jval.newArray;
@@ -66,9 +78,21 @@ final class PlayerIO {
             .put("waveSeconds", state.wavetime / 60f).put("fog", state.rules.fog);
         if (!player.dead()) {
             Unit u = player.unit();
-            result.put("unit", unitInfo(u).put("plans", u.plans.size)
+            Jval unit = unitInfo(u).put("plans", u.plans.size)
                 .put("carry", u.stack.amount).put("item", u.stack.item.name)
-                .put("canMineTier", u.type.mineTier).put("capacity", u.type.itemCapacity));
+                .put("canMineTier", u.type.mineTier).put("capacity", u.type.itemCapacity);
+            if (!u.plans.isEmpty()) {
+                Jval queued = newArray();
+                int shown = 0;
+                for (BuildPlan plan : u.plans) {
+                    if (shown++ >= 8) break;
+                    Jval item = newObject().put("x", plan.x).put("y", plan.y).put("breaking", plan.breaking);
+                    if (plan.block != null) item.put("block", plan.block.name).put("rot", plan.rotation);
+                    queued.add(item);
+                }
+                unit.put("buildPlans", queued);
+            }
+            result.put("unit", unit);
         }
         var core = player.bestCore();
         if (core != null) result.put("core", buildingInfo(core));
@@ -94,7 +118,7 @@ final class PlayerIO {
 
     private static boolean page(int index, Jval q) {
         int offset = Math.max(0, q.getInt("offset", 0));
-        int limit = Math.max(1, Math.min(128, q.getInt("limit", 64)));
+        int limit = Math.max(1, Math.min(256, q.getInt("limit", 64)));
         return index >= offset && (long)index < (long)offset + limit;
     }
 
@@ -148,7 +172,7 @@ final class PlayerIO {
 
     private Jval buildingInfo(Building b) {
         Jval out = newObject().put("x", b.tileX()).put("y", b.tileY()).put("block", b.block.name)
-            .put("size", b.block.size).put("team", b.team.name).put("rot", b.rotation)
+            .put("size", b.block.size).put("sizeOffset", b.block.sizeOffset).put("team", b.team.name).put("rot", b.rotation)
             .put("hp", b.health).put("maxHp", b.maxHealth);
         if (b.team != player.team()) return out;
         if (b.items != null) {
@@ -156,7 +180,29 @@ final class PlayerIO {
             b.items.each((item, amount) -> items.put(item.name, amount));
             out.put("items", items);
         }
-        if (b.power != null) out.put("power", b.power.status);
+        if (b.liquids != null && b.liquids.currentAmount() > 0.001f) {
+            Jval liquids = newObject();
+            b.liquids.each((liquid, amount) -> {
+                if (amount > 0.001f) liquids.put(liquid.name, Math.round(amount * 100f) / 100f);
+            });
+            if (liquids.asObject().size > 0) out.put("liquids", liquids);
+        }
+        if (b.power != null) {
+            out.put("power", b.power.status);
+            if (b.power.graph != null) {
+                var graph = b.power.graph;
+                out.put("powerBalance", Math.round(graph.getPowerBalance() * 60f * 10f) / 10f)
+                    .put("powerProduced", Math.round(graph.getLastPowerProduced() * 60f * 10f) / 10f)
+                    .put("powerNeeded", Math.round(graph.getLastPowerNeeded() * 60f * 10f) / 10f);
+                if (graph.getTotalBatteryCapacity() > 0f) {
+                    out.put("battery", Math.round(graph.getBatteryStored()));
+                    out.put("batteryCapacity", Math.round(graph.getTotalBatteryCapacity()));
+                }
+            }
+        }
+        Object cfg = b.config();
+        if (cfg instanceof UnlockableContent c) out.put("config", c.name);
+        else if (cfg instanceof Integer n) out.put("config", n);
         if (b instanceof GenericCrafterBuild c) out.put("progress", c.progress());
         if (b instanceof UnitFactoryBuild f) {
             out.put("progress", f.fraction());
@@ -192,9 +238,60 @@ final class PlayerIO {
         if (block == null) throw new IllegalArgumentException("unknown block");
         Jval costs = newObject();
         for (ItemStack stack : block.requirements) costs.put(stack.item.name, stack.amount);
-        Jval result = newObject().put("name", block.name).put("size", block.size).put("cost", costs)
-            .put("itemCapacity", block.itemCapacity).put("solid", block.solid)
+        Jval result = newObject().put("name", block.name).put("size", block.size).put("sizeOffset", block.sizeOffset)
+            .put("category", block.category.name()).put("cost", costs)
+            .put("itemCapacity", block.itemCapacity).put("solid", block.solid).put("rotate", block.rotate)
+            .put("hasPower", block.hasPower).put("hasItems", block.hasItems).put("hasLiquids", block.hasLiquids)
+            .put("acceptsPayload", block.acceptsPayload).put("outputsPayload", block.outputsPayload)
             .put("placeable", block.isPlaceable()).put("banned", block.isBanned());
+        if (block.consPower != null) {
+            if (block.consPower.usage > 0f) result.put("consumePower", Math.round(block.consPower.usage * 60f * 10f) / 10f);
+            if (block.consPower.capacity > 0f) result.put("powerCapacity", Math.round(block.consPower.capacity));
+        }
+        if (block instanceof PowerGenerator gen) {
+            result.put("powerProduction", Math.round(gen.powerProduction * 60f * 10f) / 10f);
+        }
+        Jval consumeItems = newObject();
+        Jval consumeLiquids = newObject();
+        for (Consume c : block.consumers) {
+            if (c instanceof ConsumeItems ci) {
+                for (ItemStack stack : ci.items) consumeItems.put(stack.item.name, stack.amount);
+            } else if (c instanceof ConsumeLiquid cl) {
+                consumeLiquids.put(cl.liquid.name, Math.round(cl.amount * 60f * 100f) / 100f);
+            }
+        }
+        if (consumeItems.asObject().size > 0) result.put("consumeItems", consumeItems);
+        if (consumeLiquids.asObject().size > 0) result.put("consumeLiquids", consumeLiquids);
+        if (block instanceof GenericCrafter crafter) {
+            result.put("craftTime", crafter.craftTime);
+            Jval outputs = newObject();
+            if (crafter.outputItem != null) outputs.put(crafter.outputItem.item.name, crafter.outputItem.amount);
+            if (crafter.outputItems != null) {
+                for (ItemStack stack : crafter.outputItems) outputs.put(stack.item.name, stack.amount);
+            }
+            if (outputs.asObject().size > 0) result.put("outputItems", outputs);
+            if (crafter.outputLiquid != null) {
+                result.put("outputLiquid", newObject().put("liquid", crafter.outputLiquid.liquid.name)
+                    .put("amount", Math.round(crafter.outputLiquid.amount * 60f * 100f) / 100f));
+            }
+        }
+        if (block instanceof Drill drill) {
+            result.put("drillTier", drill.tier).put("drillTime", drill.drillTime);
+        }
+        if (block instanceof PowerNode node) {
+            result.put("laserRange", node.laserRange).put("maxNodes", node.maxNodes);
+        }
+        if (block instanceof ItemBridge bridge) {
+            result.put("bridgeRange", bridge.range);
+        }
+        if (block instanceof BaseTurret turret) {
+            result.put("range", Math.round(turret.range / tilesize * 10f) / 10f);
+        }
+        if (block instanceof ItemTurret itemTurret) {
+            Jval ammo = newArray();
+            for (Item item : itemTurret.ammoTypes.keys()) ammo.add(item.name);
+            result.put("ammoItems", ammo);
+        }
         if (block instanceof UnitFactory factory) {
             Jval plans = newArray();
             for (var plan : factory.plans) {
@@ -203,6 +300,14 @@ final class PlayerIO {
                 plans.add(newObject().put("type", plan.unit.name).put("items", items).put("ticks", plan.time));
             }
             result.put("plans", plans);
+        }
+        if (block instanceof Reconstructor rec) {
+            result.put("constructTime", rec.constructTime);
+            Jval upgrades = newArray();
+            for (UnitType[] pair : rec.upgrades) {
+                if (pair.length >= 2) upgrades.add(newObject().put("from", pair[0].name).put("to", pair[1].name));
+            }
+            result.put("upgrades", upgrades);
         }
         return result;
     }
@@ -255,6 +360,12 @@ final class PlayerIO {
     }
 
     private Object config(Building b, Jval value) {
+        if (value == null || value.isNull()) return null;
+        if (value.isObject() && value.has("x") && value.has("y")) {
+            Tile target = tile(value);
+            if (!visible(target)) throw new IllegalArgumentException("config target outside visibility");
+            return Point2.pack(target.x, target.y);
+        }
         if (value.isNumber()) return value.asInt();
         String name = value.asString();
         if (b.block instanceof UnitFactory f) {
@@ -278,8 +389,10 @@ final class PlayerIO {
             return newObject().put("accepted", true);
         }
         Tile t = tile(q);
-        if (!visible(t) && !op.equals("move")) throw new IllegalArgumentException("outside visibility");
-        Building b = t.build;
+        if (!visible(t) && !op.equals("move") && !op.equals("command")) {
+            throw new IllegalArgumentException("outside visibility");
+        }
+        Building b = visible(t) ? t.build : null;
         switch (op) {
             case "move" -> { client.mining = null; client.destination = t; }
             case "mine" -> {
@@ -330,8 +443,14 @@ final class PlayerIO {
                     if (ids.size >= 200) break;
                 }
                 if (ids.isEmpty()) throw new IllegalArgumentException("no commandable units selected");
-                Call.commandUnits(player, ids.toArray(), q.getBool("attack", false) && b != null && b.team != player.team() ? b : null,
-                    null, new Vec2(t.worldx(), t.worldy()), false, true);
+                Unit targetUnit = null;
+                if (q.has("targetUnit")) {
+                    Unit cand = Groups.unit.getByID(q.getInt("targetUnit", -1));
+                    if (cand != null && cand.team != player.team() && visible(cand)) targetUnit = cand;
+                }
+                Building targetBuild = q.getBool("attack", false) && b != null && b.team != player.team() ? b : null;
+                Call.commandUnits(player, ids.toArray(), targetBuild, targetUnit,
+                    new Vec2(t.worldx(), t.worldy()), q.getBool("queue", false), true);
                 return newObject().put("commanded", ids.size);
             }
             default -> throw new IllegalArgumentException("unknown operation");

@@ -13,16 +13,16 @@
 ./labctl train --profile quick --rounds 1
 ```
 
-初始玩家只会根据眼前的矿和核心库存选择采矿。练习可直接运行。自主开发使用宿主上的模型。可通过 `SERPULO_LLM_ENDPOINT` 指定完整的 Chat Completions 地址、`SERPULO_LLM_MODEL` 指定模型，并通过 `SERPULO_LLM_API_KEY` 或 `GOOGLE_APPLICATION_CREDENTIALS` 选择认证方式。Vertex 服务账号可自动推导 global 端点。也可把 `model`、`endpoint`、`credentials_file` 存进仅自己可读的 `lab.local.json`。密钥只在宿主上使用。
+初始玩家只会根据眼前的矿和核心库存选择采矿。练习可直接运行。自主开发使用宿主上的模型。可通过 `SERPULO_LLM_ENDPOINT` 指定完整的 Chat Completions 地址、`SERPULO_LLM_MODEL` 指定模型，并通过 `SERPULO_LLM_API_KEY` 或 `GOOGLE_APPLICATION_CREDENTIALS` 选择认证方式。Vertex 服务账号可自动推导 global 端点。也可把 `model`、`endpoint`、`credentials_file`、`proxy`（可选）存进仅自己可读的 `lab.local.json`。密钥只在宿主上使用。
 
 ## 训练和监测
 
 ```sh
 ./labctl train --rounds 1            # 一轮正式训练
-./labctl train --forever             # 连续正式训练，Ctrl-C 停止
+./labctl train --forever --jobs 3    # 连续正式训练（并发 3 路原版评测），Ctrl-C 停止
 ./labctl status --watch              # 在另一个终端每两秒查看正在进行的对局
 ./labctl history --profile standard  # 每轮的假设、对照分数、晋级原因和 token 用量
-./labctl audit                       # 用当前正式版本单独跑保留图
+./labctl audit --jobs 3              # 用当前正式版本单独跑保留图
 ```
 
 要关闭终端后继续跑，执行 `nohup ./labctl train --forever > .lab/train.log 2>&1 &`。需要保持宿主和 Docker 运行。重新执行同一训练命令会从最后一次晋级的版本继续。未完成的对照会记为中断。训练器对临时基础设施故障等待 30 秒后重试。

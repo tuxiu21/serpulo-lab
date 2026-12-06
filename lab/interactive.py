@@ -26,7 +26,7 @@ Use game to query or act as the ordinary player in this game. Use run to try the
 Briefly state the intended change or observation. Finish with a concrete answer. Do not save map-specific
 knowledge or locations in source. For a text-only provider use one JSON object with tool and arguments per turn,
 or WRITE path followed by file contents, or SHELL followed by commands. A plain text answer ends your turn.
-Available tools: read, write, delete, shell, game, run, reply.
+Available tools: read, edit, write, delete, shell, game, run, reply.
 """
 
 
