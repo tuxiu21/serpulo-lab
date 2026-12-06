@@ -160,6 +160,7 @@ class DeveloperTests(unittest.TestCase):
             self.assertEqual(response["version"], "practice-version")
             self.assertEqual(response["report"], {"error": "exited early"})
             self.assertEqual(response["stderr_tail"], "own diagnostic")
+            self.assertNotIn("stderr_truncated", response)
             self.assertEqual(response["failed_actions"][0]["error"], "invalid placement")
             received = {args[0][-1]: args[1] for args, _ in dev.exec.call_args_list}
             self.assertEqual(received[response["player.log"]], "own diagnostic")
@@ -179,6 +180,7 @@ class DeveloperTests(unittest.TestCase):
                 store.version.return_value = "v1"
                 response = practice(dev, None, "A", 10, ids, store)
             self.assertIn("TAIL_END", response.get("stderr_tail", ""))
+            self.assertIn("/tmp/last-player.log", response.get("stderr_truncated", ""))
             received = {args[0][-1]: args[1] for args, _ in dev.exec.call_args_list}
             self.assertEqual(len(received[response["player.log"]]), 48000)
             self.assertTrue(received[response["player.log"]].endswith("TAIL_END\n"))
@@ -296,6 +298,21 @@ class DeveloperTests(unittest.TestCase):
                 m = Model()
             self.assertEqual(m.proxy, "http://127.0.0.1:7890")
             self.assertIsNotNone(m.opener)
+
+            replies = iter([
+                {"choices": [{"message": {"role": "assistant", "content": ""}}], "usage": {"prompt_tokens": 10, "completion_tokens": 0}},
+                {"choices": [{"message": {"role": "assistant", "content": "ok"}}], "usage": {"prompt_tokens": 10, "completion_tokens": 2}},
+            ])
+            with patch("lab.model.post", side_effect=lambda *a, **kw: next(replies)), patch("lab.model.time.sleep"):
+                msg = m.completion([{"role": "user", "content": "hi"}])
+            self.assertEqual(msg["content"], "ok")
+            self.assertEqual(m.calls, 2)
+
+            empty = {"choices": [{"message": {"role": "assistant", "content": ""}}], "usage": {"prompt_tokens": 5, "completion_tokens": 0}}
+            with patch("lab.model.post", return_value=empty), patch("lab.model.time.sleep"):
+                msg = m.completion([{"role": "user", "content": "hi"}])
+            self.assertEqual(msg["content"], "")
+            self.assertEqual(m.calls, 5)
 
     def test_text_tool_transports(self):
         expected = {"tool": "read", "path": "player.py"}

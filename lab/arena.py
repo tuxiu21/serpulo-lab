@@ -37,16 +37,19 @@ SAMPLE = """
 (function(){
  var own=Vars.state.rules.defaultTeam, enemy=Vars.state.rules.waveTeam;
  function hp(t){var cores=t.cores(), value=0; for(var i=0;i<cores.size;i++) value+=cores.get(i).health; return Math.round(value);}
- var blds=own.data().buildings, drills=0, smelters=0, factories=0, reconstructors=0, powerGen=0, seenG={};
+ var blds=own.data().buildings, drills=0, smelters=0, factories=0, reconstructors=0, powerGen=0, totalPowerGen=0;
+ var initIds=(typeof __serpuloInitGenIds!=="undefined")?__serpuloInitGenIds:{};
+ var initPos=(typeof __serpuloInitGenPos!=="undefined")?__serpuloInitGenPos:{};
  for(var i=0;i<blds.size;i++){
   var b=blds.get(i), blk=b.block;
   if(blk instanceof Packages.mindustry.world.blocks.production.Drill) drills++;
   if(blk==Blocks.siliconSmelter||blk==Blocks.siliconCrucible) smelters++;
   if(blk instanceof Packages.mindustry.world.blocks.units.UnitFactory) factories++;
   if(blk instanceof Packages.mindustry.world.blocks.units.Reconstructor){factories++; reconstructors++;}
-  if(b.power!=null && b.power.graph!=null){
-   var gid=b.power.graph.getID();
-   if(!seenG[gid]){seenG[gid]=1; powerGen+=b.power.graph.getLastPowerProduced()*60;}
+  var prod=b.getPowerProduction()*60;
+  if(prod>0){
+   totalPowerGen+=prod;
+   if(!initIds[b.id] && !initPos[b.pos()]) powerGen+=prod;
   }
  }
  var eb=enemy.data().buildings, enemyBaseHp=0;
@@ -67,7 +70,8 @@ SAMPLE = """
  own_hp:hp(own), enemy_hp:hp(enemy), enemy_base_hp:Math.round(enemyBaseHp),
  copper:own.items().get(Items.copper), lead:own.items().get(Items.lead),
  graphite:own.items().get(Items.graphite), silicon:own.items().get(Items.silicon),
- titanium:own.items().get(Items.titanium), power_gen:Math.round(powerGen),
+ titanium:own.items().get(Items.titanium), power_gen:powerGen>0?Math.max(1,Math.round(powerGen)):0,
+ total_power_gen:Math.round(totalPowerGen),
  drills:drills, smelters:smelters, factories:factories, reconstructors:reconstructors,
  units:units, heavy:heavy});
 })()
@@ -107,6 +111,15 @@ class Arena:
             self.server.until(lambda s: self.marker+"READY" in s, 20)
             self.server.send(f"host {self.title} attack")
             self.server.until(lambda s: "Opened a server" in s, 30)
+            self.server.send(
+                'js __serpuloInitGenIds={}; __serpuloInitGenPos={}; '
+                '(function(){var blds=Vars.state.rules.defaultTeam.data().buildings; '
+                'for(var i=0;i<blds.size;i++){var b=blds.get(i); '
+                'if(b.block instanceof Packages.mindustry.world.blocks.power.PowerGenerator||b.getPowerProduction()>0){'
+                '__serpuloInitGenIds[b.id]=1; __serpuloInitGenPos[b.pos()]=1;}} '
+                f'return "{self.marker}INIT";}})()'
+            )
+            self.server.until(lambda s: self.marker+"INIT" in s, 20)
             self.client_stack = self.stack.enter_context(contextlib.ExitStack())
             self.join_player()
         except BaseException:

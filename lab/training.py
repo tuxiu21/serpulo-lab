@@ -247,8 +247,13 @@ def practice(dev, model, alias, duration, practices, store):
         target = "/tmp/" + destination
         dev.exec(["sh", "-c", 'cat > "$1"', "sh", target], text)
         feedback[source] = target
-    if tails.get("player.log", "").strip():
-        feedback["stderr_tail"] = tails["player.log"][-2400:]
+    plog = tails.get("player.log", "")
+    if plog.strip():
+        feedback["stderr_tail"] = plog[-2400:]
+        if len(plog) > 2400:
+            feedback["stderr_truncated"] = (
+                f"showing last 2400 of {len(plog)} chars; read /tmp/last-player.log via shell instead of shrinking probes"
+            )
     failed = []
     for line in tails.get("trace.jsonl", "").splitlines():
         try:

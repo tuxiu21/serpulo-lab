@@ -106,7 +106,9 @@ class Model:
                     self.calls += 1
                     self.input_tokens += usage.get("prompt_tokens", 0)
                     self.output_tokens += usage.get("completion_tokens", 0)
-                return message
+                if (message.get("content") or "").strip() or message.get("tool_calls") or attempt >= 2:
+                    return message
+                last = "empty model response"
             except urllib.error.HTTPError as exc:
                 last = f"provider HTTP {exc.code}"
                 if exc.code in (400, 422) and "tools" in payload:

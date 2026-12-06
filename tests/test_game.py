@@ -74,7 +74,11 @@ while True:
             rec = arena.call({"op": "block", "name": "additive-reconstructor"})
             self.assertTrue(rec["upgrades"])
             self.assertIn("enemy_base_hp", initial)
-            self.assertIn("power_gen", initial)
+            self.assertEqual(initial["power_gen"], 0)
+            self.assertIn("total_power_gen", initial)
+            time.sleep(1.5)
+            later = arena.sample()
+            self.assertEqual(later["power_gen"], 0)
             stream = arena.call({"op": "world", "length": 128})
             if state["fog"]:
                 self.assertIn("error", stream)
