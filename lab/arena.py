@@ -15,6 +15,7 @@ from .sandbox import DEBUG_OWNER, OWNER, Channel, Worker, docker_name, isolation
 
 ANSI = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 _LIVE_LOCK = threading.Lock()
+_ARENA_START_LOCK = threading.Lock()
 _LIVE_MATCHES = {}
 PRUNE_LOGS = ("events.jsonl", "trace.jsonl", "observations.jsonl", "client.log", "server.log", "player.log")
 
@@ -97,15 +98,15 @@ class Arena:
                                    "--tmpfs", "/match:rw,exec,nosuid,nodev,size=192m,uid=10001,gid=10001,mode=0700",
                                    ARENA, self.asset], log)
             self.stack.callback(self.server.close)
-            self.server.until(lambda s: "Server loaded" in s, 35)
+            self.server.until(lambda s: "Server loaded" in s, 60)
             for setting in ("socketInput false", "strict true", "autoPause true", "roundExtraTime 600"):
                 self.server.send("config " + setting)
             if self.port:
                 self.server.send("config name Serpulo Lab | Interactive")
             self.server.send(f'js Events.on(GameOverEvent,cons(e=>print("{self.marker}WIN "+e.winner.id))); "{self.marker}READY"')
-            self.server.until(lambda s: self.marker+"READY" in s, 12)
+            self.server.until(lambda s: self.marker+"READY" in s, 20)
             self.server.send(f"host {self.title} attack")
-            self.server.until(lambda s: "Opened a server" in s, 20)
+            self.server.until(lambda s: "Opened a server" in s, 30)
             self.client_stack = self.stack.enter_context(contextlib.ExitStack())
             self.join_player()
         except BaseException:
@@ -126,26 +127,27 @@ class Arena:
                                    "-Duser.home=/match/client", "-cp", "/opt/serpulo/client:/opt/serpulo/server.jar",
                                    "lab.PlayerClient"], log)
             self.client_stack.callback(self.bridge.close)
-            end = time.monotonic() + 30
+            end = time.monotonic() + 60
             while time.monotonic() < end:
-                status = self.call({"op": "status"})
+                status = self.call({"op": "status"}, timeout=max(1.0, end - time.monotonic()))
                 if status["disconnected"]:
                     raise LabError("network player disconnected during startup")
-                if status["connected"] and not self.call({"op": "self"}).get("dead", True):
-                    break
+                if status["connected"]:
+                    if not self.call({"op": "self"}, timeout=max(1.0, end - time.monotonic())).get("dead", True):
+                        break
                 time.sleep(.2)
             else:
                 raise LabError("ordinary player did not spawn")
 
-    def call(self, request):
+    def call(self, request, timeout=12):
         with self.bridge_lock:
-            self.bridge.send(json.dumps(request, separators=(",", ":")))
-            line = self.bridge.until(lambda s: s.startswith("PLAYER "), 10)
+            self.bridge.send(json.dumps(request, separators=(",", ":")), timeout=max(5, timeout))
+            line = self.bridge.until(lambda s: s.startswith("PLAYER "), timeout)
         return json.loads(line[len("PLAYER "):])
 
     def sample(self):
         self.server.send(f'js "{self.marker}DATA "+{SAMPLE}')
-        end = time.monotonic() + 6
+        end = time.monotonic() + 10
         while time.monotonic() < end:
             line = self.server.line(end - time.monotonic())
             if line is None:
@@ -334,7 +336,12 @@ def play(files, alias, seconds, purpose, model=None, abort=None):
         with Events(directory) as events, built_player(files) as worker, contextlib.ExitStack() as stack:
             if abort and abort.is_set():
                 raise LabError("evaluation aborted")
-            arena = stack.enter_context(Arena(alias, directory))
+            with _ARENA_START_LOCK:
+                if abort and abort.is_set():
+                    raise LabError("evaluation aborted")
+                arena = stack.enter_context(Arena(alias, directory))
+            if abort and abort.is_set():
+                raise LabError("evaluation aborted")
             initial = arena.sample()
             if initial["players"] != 1 or initial["own_hp"] <= 0 or initial["enemy_hp"] <= 0:
                 raise LabError("arena must start with one player and two opposing live teams")

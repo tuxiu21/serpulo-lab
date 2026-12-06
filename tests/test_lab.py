@@ -1,3 +1,4 @@
+import contextlib
 import json
 import io
 import os
@@ -9,7 +10,7 @@ from contextlib import redirect_stdout
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from lab.arena import CandidateMatchError, prune_matches, summarize
+from lab.arena import Arena, CandidateMatchError, play, prune_matches, summarize
 from lab.common import CandidateError, LabError
 from lab.model import Model
 from lab.sandbox import check_sources, source_id, source_path
@@ -221,3 +222,89 @@ class DeveloperTests(unittest.TestCase):
             self.assertEqual(store.champion("standard"), parent)
             self.assertEqual(store.rollback("quick", None), parent)
             self.assertEqual(store.files(candidate)["player.py"], "print('candidate')")
+
+
+class ArenaStartupTests(unittest.TestCase):
+    def test_join_player_uses_startup_budget_for_bridge_calls(self):
+        with tempfile.TemporaryDirectory() as temp:
+            arena = Arena("A", Path(temp))
+            arena.client_stack = contextlib.ExitStack()
+            self.addCleanup(arena.client_stack.close)
+            timeouts = []
+            replies = iter([
+                'PLAYER {"connected":false,"disconnected":false}',
+                'PLAYER {"connected":true,"disconnected":false}',
+                'PLAYER {"dead":false}',
+                'PLAYER {"ok":true}',
+            ])
+
+            class FakeChannel:
+                def __init__(self, command, log=None):
+                    self.sent = []
+                def send(self, value, timeout=5):
+                    self.sent.append((value, timeout))
+                def until(self, predicate, timeout):
+                    timeouts.append(timeout)
+                    return next(replies)
+                def close(self):
+                    pass
+
+            with patch("lab.arena.Channel", FakeChannel), patch("lab.arena.time.sleep"):
+                arena.join_player()
+                self.assertEqual(arena.call({"op": "status"}), {"ok": True})
+            self.assertEqual(len(timeouts), 4)
+            self.assertTrue(all(t > 30 for t in timeouts[:3]), f"expected startup timeouts >30s, got {timeouts[:3]}")
+            self.assertEqual(timeouts[3], 12)
+
+    def test_play_serializes_arena_startup_and_aborts_before_entering(self):
+        with tempfile.TemporaryDirectory() as temp, patch("lab.arena.DATA", Path(temp)):
+            entered = threading.Event()
+            release = threading.Event()
+            active = 0
+            max_active = 0
+            lock = threading.Lock()
+            abort = threading.Event()
+
+            class FakeArena:
+                def __init__(self, alias, directory):
+                    self.name = "fake-arena"
+                def __enter__(self):
+                    nonlocal active, max_active
+                    with lock:
+                        active += 1
+                        max_active = max(max_active, active)
+                    entered.set()
+                    release.wait(timeout=2)
+                    with lock:
+                        active -= 1
+                    raise LabError("stop after startup")
+                def __exit__(self, *exc):
+                    pass
+
+            @contextlib.contextmanager
+            def fake_worker(files):
+                yield Mock()
+
+            files = {"player.py": "pass", "build.sh": "true"}
+            errors = []
+
+            def run_play():
+                try:
+                    play(files, "A", 5, "comparison", abort=abort)
+                except LabError as exc:
+                    errors.append(str(exc))
+
+            with patch("lab.arena.built_player", fake_worker), patch("lab.arena.Arena", FakeArena):
+                t1 = threading.Thread(target=run_play)
+                t2 = threading.Thread(target=run_play)
+                t1.start()
+                self.assertTrue(entered.wait(timeout=2))
+                t2.start()
+                time.sleep(0.05)
+                abort.set()
+                release.set()
+                t1.join(timeout=2)
+                t2.join(timeout=2)
+
+            self.assertEqual(max_active, 1)
+            self.assertEqual(sorted(errors), ["evaluation aborted", "stop after startup"])
