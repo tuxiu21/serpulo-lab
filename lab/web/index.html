@@ -1,0 +1,48 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <title>Serpulo Lab · 对局调试</title>
+    <link rel="icon" href="data:," />
+    <link rel="stylesheet" href="/debug.css" />
+  </head>
+  <body>
+    <header>
+      <a class="brand" href="/" aria-label="Serpulo Lab 首页"><i aria-hidden="true"></i>Serpulo Lab</a
+      ><span class="divider"></span><span>对局调试</span><span id="connection" role="status">连接中</span>
+    </header>
+    <main>
+      <nav aria-label="调试视图">
+        <button data-tab="training" aria-current="page">训练观察</button
+        ><button data-tab="interactive">互动调试</button><button data-tab="rounds">训练开发</button>
+      </nav>
+      <div class="layout">
+        <aside>
+          <div class="section-title">
+            <h2 id="list-title">训练对局</h2>
+            <button id="refresh" class="icon" title="刷新列表" aria-label="刷新列表">↻</button>
+          </div>
+          <div id="list"></div>
+          <button id="more" class="secondary wide" hidden>加载更多记录</button>
+        </aside>
+        <article>
+          <div id="access"></div>
+          <div id="match"></div>
+          <div id="controls" hidden></div>
+          <section id="evidence">
+            <div class="section-title">
+              <h2>事件时间线</h2>
+              <label class="follow"><input id="follow" type="checkbox" checked /> 跟随最新</label>
+            </div>
+            <div id="notice"></div>
+            <button id="older" class="secondary wide" hidden>查看更早事件</button>
+            <div id="events"></div>
+          </section>
+        </article>
+      </div>
+      <div id="error" role="alert" hidden></div>
+    </main>
+    <script src="/debug.js" defer></script>
+  </body>
+</html>

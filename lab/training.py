@@ -22,6 +22,7 @@ canBuild(x,y,block,rot=0): {valid:bool}.
 move/mine(x,y); build(x,y,block,rot=0); break(x,y); stop(); aim(x,y,shoot=True);
 config(x,y,value=unit or item name or integer); rotate(x,y,clockwise=True);
 withdraw(x,y,item,amount), deposit(x,y) require transfer range. command(x,y,ids=[...],attack=False).
+decision(summary) records a short player-facing intent when your plan changes.
 reason(prompt) can ask the host model for text up to 12 times per match. Output uses the same match clock.
 Coordinates are in tiles. Rotations 0,1,2,3 are east,north,west,south. Use on-demand observations.
 Build/mine approach the requested target. Other logistics and elapsed-position history are yours to program.
@@ -73,6 +74,34 @@ DEV_TOOLS = [
     function("submit", "Freeze the updated source for the independent judge",
              hypothesis="string", change="string", expected="string"),
 ]
+
+
+WORKSPACE_TOOLS = {"read", "write", "delete", "shell"}
+
+
+def workspace_call(dev, call):
+    tool = call["tool"]
+    if tool == "read":
+        return dev.exec(["cat", "--", source_path(call["path"])])
+    elif tool == "write":
+        path = source_path(call["path"])
+        if not isinstance(call["content"], str) or len(call["content"].encode()) > 160000:
+            raise ValueError("invalid source size")
+        script = "from pathlib import Path;import sys;p=Path(sys.argv[1]);p.parent.mkdir(parents=True,exist_ok=True);p.write_bytes(sys.stdin.buffer.read())"
+        dev.exec(["python3", "-IS", "-c", script, path], call["content"])
+        return "saved " + path
+    elif tool == "delete":
+        return dev.exec(["rm", "--", source_path(call["path"])])
+    elif tool == "shell":
+        return dev.exec(["sh", "-c", str(call["command"])], timeout=35)
+    raise ValueError("unknown workspace tool")
+
+
+def model_call(assistant, native):
+    if native:
+        params = native["function"]["arguments"]
+        return {**(json.loads(params) if isinstance(params, str) else params), "tool": native["function"]["name"]}
+    return parse_call(assistant["content"])
 
 
 def brief(report):
@@ -220,27 +249,11 @@ def develop(store, model, number, profile, parent, context, max_steps):
             # The candidate's text is data, and only a single scoped tool call is dispatched.
             messages.append(assistant)
             try:
-                if native:
-                    params = native["function"]["arguments"]
-                    call = {**(json.loads(params) if isinstance(params, str) else params),
-                            "tool": native["function"]["name"]}
-                else:
-                    call = parse_call(assistant["content"])
+                call = model_call(assistant, native)
                 tool = call["tool"]
                 print(f"  developer {i+1}/{max_steps}: {tool}", flush=True)
-                if tool == "read":
-                    result = dev.exec(["cat", "--", source_path(call["path"])])
-                elif tool == "write":
-                    path = source_path(call["path"])
-                    if not isinstance(call["content"], str) or len(call["content"].encode()) > 160000:
-                        raise ValueError("invalid source size")
-                    script = "from pathlib import Path;import sys;p=Path(sys.argv[1]);p.parent.mkdir(parents=True,exist_ok=True);p.write_bytes(sys.stdin.buffer.read())"
-                    dev.exec(["python3", "-IS", "-c", script, path], call["content"])
-                    result = "saved " + path
-                elif tool == "delete":
-                    result = dev.exec(["rm", "--", source_path(call["path"])])
-                elif tool == "shell":
-                    result = dev.exec(["sh", "-c", str(call["command"])], timeout=35)
+                if tool in WORKSPACE_TOOLS:
+                    result = workspace_call(dev, call)
                 elif tool == "read_version":
                     if call["version"] not in allowed_versions:
                         raise ValueError("choose a recent candidate or incumbent")
@@ -254,7 +267,9 @@ def develop(store, model, number, profile, parent, context, max_steps):
                 elif tool == "submit":
                     summary = {k: str(call[k])[:1400] for k in ("hypothesis", "change", "expected")}
                     check_general(summary)
-                    return candidate_source(dev, parent_files), {**summary, "practices": practices}
+                    files = candidate_source(dev, parent_files)
+                    trace.write(json.dumps({"step": i+1, "result": "submitted for evaluation"})+"\n")
+                    return files, {**summary, "practices": practices}
                 else:
                     raise ValueError("unknown tool")
             except (CandidateError, ValueError, KeyError, TypeError) as error:
@@ -294,6 +309,8 @@ def comparison(incumbent, candidate):
     if not incumbent or len(incumbent) != len(candidate):
         raise LabError("unpaired evaluation")
     for old, new in zip(incumbent, candidate):
+        if old["purpose"] not in ("comparison", "validation"):
+            raise LabError("only independent evaluation games can be compared")
         if any(old[k] != new[k] for k in ("arena", "purpose", "seconds", "speed", "strict")):
             raise LabError("mismatched evaluation conditions")
         if {old["outcome"], new["outcome"]} - {"win", "loss", "timeout"}:

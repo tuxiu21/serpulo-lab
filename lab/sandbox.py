@@ -11,12 +11,13 @@ from pathlib import PurePosixPath
 from .common import CandidateError, ROOT, WORKER
 
 OWNER = f"{os.getuid()}-{hashlib.sha256(str(ROOT).encode()).hexdigest()[:12]}"
+DEBUG_OWNER = OWNER + "-debug"
 
 
 class Channel:
     """Bounded newline protocol, with deadlines for both sides of the pipe."""
-    def __init__(self, command, log=None, stderr=None):
-        self.p = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+    def __init__(self, command, log=None, stderr=None, stdin=subprocess.PIPE):
+        self.p = subprocess.Popen(command, stdin=stdin, stdout=subprocess.PIPE,
                                   stderr=subprocess.STDOUT if stderr is None else subprocess.PIPE, bufsize=0)
         self.stderr_thread = None
         if stderr is not None:
@@ -31,7 +32,8 @@ class Channel:
             self.stderr_thread = threading.Thread(target=drain, daemon=True)
             self.stderr_thread.start()
         os.set_blocking(self.p.stdout.fileno(), False)
-        os.set_blocking(self.p.stdin.fileno(), False)
+        if self.p.stdin:
+            os.set_blocking(self.p.stdin.fileno(), False)
         self.buffer = bytearray()
         self.log = log
         self.logged = 0
@@ -85,7 +87,8 @@ class Channel:
         raise TimeoutError(f"process response timed out ({last[-240:]})")
 
     def close(self):
-        self.p.stdin.close()
+        if self.p.stdin:
+            self.p.stdin.close()
         if self.p.poll() is None:
             self.p.terminate()
             try:
@@ -104,13 +107,24 @@ def docker_name(role):
     return f"serpulo-{role}-{uuid.uuid4().hex[:12]}"
 
 
-def isolation(name, memory, cpus):
-    return ["--name", name, "--label", f"serpulo-lab.owner={OWNER}",
-            "--network", "none", "--read-only", "--user", "10001:10001",
+def isolation(name, memory, cpus, *, network="none", owner=OWNER):
+    return ["--name", name, "--label", f"serpulo-lab.owner={owner}",
+            "--network", network, "--read-only", "--user", "10001:10001",
             "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--init",
             "--memory", memory, "--memory-swap", memory, "--cpus", cpus, "--pids-limit", "180",
             "--tmpfs", "/tmp:rw,exec,nosuid,nodev,size=96m,mode=1777",
             "--log-driver", "none"]
+
+
+def publish_game(port):
+    return [arg for proto in ("tcp", "udp") for arg in ("-p", f"127.0.0.1:{port}:6567/{proto}")]
+
+
+def remove_owned(owner):
+    found = subprocess.run(["docker", "ps", "-aq", "--filter", f"label=serpulo-lab.owner={owner}"],
+                           capture_output=True, text=True, timeout=15, check=True)
+    for cid in found.stdout.split():
+        remove(cid)
 
 
 def remove(name):
@@ -172,14 +186,15 @@ print(json.dumps(files, ensure_ascii=False))
 
 
 class Worker:
-    def __init__(self, files):
+    def __init__(self, files, *, owner=OWNER):
         check_sources(files)
         self.files = files
         self.name = docker_name("worker")
+        self.owner = owner
 
     def __enter__(self):
         try:
-            subprocess.run(["docker", "run", "-d", *isolation(self.name, "512m", "1"),
+            subprocess.run(["docker", "run", "-d", *isolation(self.name, "512m", "1", owner=self.owner),
                             "--tmpfs", "/work:rw,exec,nosuid,nodev,size=96m,uid=10001,gid=10001,mode=0700",
                             WORKER], check=True, capture_output=True, timeout=30)
             self.exec(["python3", "-IS", "-c", RESTORE], json.dumps(self.files))

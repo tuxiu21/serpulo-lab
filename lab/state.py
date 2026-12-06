@@ -13,13 +13,13 @@ def timestamp():
 
 
 @contextlib.contextmanager
-def exclusive():
+def exclusive(name="controller"):
     DATA.mkdir(mode=0o700, exist_ok=True)
-    with (DATA / "controller.lock").open("a") as lock:
+    with (DATA / (name + ".lock")).open("a") as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError as error:
-            raise LabError("Another controller has the project lock. 'labctl status' is read-only.") from error
+            raise LabError(f"Another {name} already has the project lock.") from error
         yield
 
 

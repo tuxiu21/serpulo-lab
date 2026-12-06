@@ -44,6 +44,16 @@ final class PlayerIO {
             case "block" -> blockInfo(q);
             case "catalog" -> catalog();
             case "sense" -> sense(q);
+            case "chat" -> client.drainChat();
+            case "say" -> {
+                String text = q.getString("text", "").strip();
+                if (text.isEmpty() || text.startsWith("/") || text.length() > maxTextLength
+                    || text.chars().anyMatch(Character::isISOControl)) {
+                    throw new IllegalArgumentException("invalid public chat message");
+                }
+                Call.sendChatMessage(text);
+                yield newObject().put("accepted", true);
+            }
             case "packets" -> client.packets(q.getLong("after", 0L), q.getInt("limit", 8));
             case "world" -> client.worldChunk(q.getInt("offset", 0), q.getInt("length", 12000));
             default -> act(op, q);

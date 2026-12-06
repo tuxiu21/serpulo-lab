@@ -2,13 +2,15 @@
 import contextlib
 import json
 import re
+import threading
 import time
 import uuid
 from collections import Counter, deque
 from datetime import datetime, timezone
 
 from .common import ACTIONS, ARENA, DATA, JAR_SHA, MAPS, READS, CandidateError, LabError
-from .sandbox import Channel, Worker, docker_name, isolation, remove, source_id
+from .events import Events, compact as json_line
+from .sandbox import DEBUG_OWNER, OWNER, Channel, Worker, docker_name, isolation, publish_game, remove, source_id
 
 ANSI = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 
@@ -17,10 +19,6 @@ class CandidateMatchError(CandidateError):
     def __init__(self, match_id, cause):
         super().__init__(str(cause))
         self.match_id = match_id
-
-
-def json_line(record):
-    return json.dumps(record, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
 
 
 def bounded_record(request, reply, timestamp):
@@ -49,35 +47,57 @@ SAMPLE = """
 
 
 class Arena:
-    def __init__(self, alias, directory):
+    def __init__(self, alias, directory, *, interactive_port=None):
         self.asset, self.title = MAPS[alias]
         self.directory = directory
         self.name = docker_name("arena")
         self.marker = "SERPULO_" + uuid.uuid4().hex[:12]
         self.winner = None
         self.stack = contextlib.ExitStack()
+        self.port = interactive_port
+        self.bridge_lock = threading.RLock()
 
     def __enter__(self):
         try:
             log = self.stack.enter_context((self.directory / "server.log").open("w"))
             self.stack.callback(remove, self.name)
-            self.server = Channel(["docker", "run", "-i", *isolation(self.name, "1280m", "2"),
+            options = isolation(self.name, "1280m", "2", network="bridge" if self.port else "none",
+                                owner=DEBUG_OWNER if self.port else OWNER)
+            if self.port:
+                options += publish_game(self.port)
+            self.server = Channel(["docker", "run", "-i", *options,
                                    "--tmpfs", "/match:rw,exec,nosuid,nodev,size=192m,uid=10001,gid=10001,mode=0700",
                                    ARENA, self.asset], log)
             self.stack.callback(self.server.close)
             self.server.until(lambda s: "Server loaded" in s, 35)
             for setting in ("socketInput false", "strict true", "autoPause true", "roundExtraTime 600"):
                 self.server.send("config " + setting)
+            if self.port:
+                self.server.send("config name Serpulo Lab | Interactive")
             self.server.send(f'js Events.on(GameOverEvent,cons(e=>print("{self.marker}WIN "+e.winner.id))); "{self.marker}READY"')
             self.server.until(lambda s: self.marker+"READY" in s, 12)
             self.server.send(f"host {self.title} attack")
             self.server.until(lambda s: "Opened a server" in s, 20)
-            log = self.stack.enter_context((self.directory / "client.log").open("w"))
+            self.client_stack = self.stack.enter_context(contextlib.ExitStack())
+            self.join_player()
+        except BaseException:
+            self.stack.close()
+            raise
+        return self
+
+    def __exit__(self, *exc):
+        self.stack.close()
+
+    def join_player(self):
+        """Attach an ordinary client to the running game, preserving the server and its players."""
+        with self.bridge_lock:
+            self.client_stack.close()
+            log = self.client_stack.enter_context((self.directory / "client.log").open("a"))
             self.bridge = Channel(["docker", "exec", "-i", "-w", "/match/client", self.name,
                                    "java", "-Xms32m", "-Xmx320m", "-XX:ActiveProcessorCount=2",
                                    "-Duser.home=/match/client", "-cp", "/opt/serpulo/client:/opt/serpulo/server.jar",
                                    "lab.PlayerClient"], log)
-            self.stack.callback(self.bridge.close)
+            self.client_stack.callback(self.bridge.close)
             end = time.monotonic() + 30
             while time.monotonic() < end:
                 status = self.call({"op": "status"})
@@ -88,17 +108,11 @@ class Arena:
                 time.sleep(.2)
             else:
                 raise LabError("ordinary player did not spawn")
-        except BaseException:
-            self.stack.close()
-            raise
-        return self
-
-    def __exit__(self, *exc):
-        self.stack.close()
 
     def call(self, request):
-        self.bridge.send(json.dumps(request, separators=(",", ":")))
-        line = self.bridge.until(lambda s: s.startswith("PLAYER "), 10)
+        with self.bridge_lock:
+            self.bridge.send(json.dumps(request, separators=(",", ":")))
+            line = self.bridge.until(lambda s: s.startswith("PLAYER "), 10)
         return json.loads(line[len("PLAYER "):])
 
     def sample(self):
@@ -132,6 +146,86 @@ def summarize(samples, outcome):
             "gains": milestones, "wave": final["wave"]}
 
 
+@contextlib.contextmanager
+def built_player(files, owner=OWNER):
+    with Worker(files, owner=owner) as worker:
+        worker.build()
+        yield worker
+
+
+class PlayerBroker:
+    """The same player permissions, inference budget and evidence for every policy run."""
+    def __init__(self, arena, events, model=None):
+        self.arena, self.events, self.model = arena, events, model
+        self.calls, self.errors = Counter(), Counter()
+        self.latest_op = self.latest_action = None
+        self.decision = None
+
+    def request(self, q, deadline=float("inf")):
+        op = q["op"]
+        self.latest_op = op[:64]
+        self.calls[self.latest_op] += 1
+        if op == "decision":
+            summary = q.get("summary")
+            if isinstance(summary, str) and summary.strip():
+                self.decision = summary.strip()[:600]
+                reply = {"accepted": True}
+            else:
+                reply = {"error": "summary required"}
+        elif op == "reason" and self.model:
+            prompt = str(q.get("prompt", ""))[:18000]
+            remaining = deadline - time.monotonic()
+            if not prompt or self.calls[op] > 12 or remaining < 3:
+                reply = {"error": "no live inference budget left for this match"}
+            else:
+                self.events.add("player", "等待模型回复", tool=op, request=q)
+                try:
+                    reply = {"text": self.model.chat([{"role": "user", "content": prompt}],
+                                                     max_tokens=650, timeout=min(18, remaining))}
+                except LabError as exc:
+                    reply = {"error": str(exc)[:300]}
+        elif op in READS or op in ACTIONS:
+            reply = self.arena.call(q)
+        else:
+            reply = {"error": "unavailable operation"}
+        if isinstance(reply, dict) and "error" in reply:
+            self.errors[str(reply["error"])[:140]] += 1
+        if op in ACTIONS:
+            self.latest_action = op
+        self.events.game(q, reply)
+        return reply
+
+
+class Policy:
+    """Drive the sandbox entrypoint via its ordinary SDK stdin/stdout protocol."""
+    def __init__(self, worker, broker, stderr):
+        self.broker = broker
+        self.channel = Channel(worker.command(["python3", "-u", "player.py"]), stderr=stderr)
+        self.last_request = time.monotonic()
+
+    def close(self):
+        self.channel.close()
+
+    def step(self, wait, deadline):
+        try:
+            line = self.channel.line(max(0, wait))
+            if line is None:
+                return None
+            q = json.loads(line)
+            if not isinstance(q, dict) or not isinstance(q.get("op"), str):
+                raise ValueError("expected an object with op")
+        except (EOFError, ValueError) as exc:
+            raise CandidateError(f"player protocol failed: {exc}") from exc
+        reply = self.broker.request(q, deadline)
+        try:
+            self.channel.send(json_line(reply))
+        except (EOFError, TimeoutError) as exc:
+            raise CandidateError("player stopped receiving observations") from exc
+        time.sleep(max(0, 0.03 - (time.monotonic() - self.last_request)))
+        self.last_request = time.monotonic()
+        return q, reply
+
+
 def play(files, alias, seconds, purpose, model=None):
     match_id = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S") + "-" + uuid.uuid4().hex[:8]
     directory = DATA / "matches" / match_id
@@ -141,27 +235,31 @@ def play(files, alias, seconds, purpose, model=None):
     metadata = {"id": match_id, "arena": alias, "purpose": purpose, "seconds": seconds,
                 "version": source_id(files), "server_sha256": JAR_SHA,
                 "model": model.model if model else None, "source": "stock-server", "strict": True, "speed": 1}
-    errors, calls = Counter(), Counter()
+    broker = None
+    arena = None
     samples = []
     observations = deque(maxlen=40)
     recent_actions = deque(maxlen=60)
     trace_size = 0
     overflow_actions = 0
     last_observed = {}
-    latest_op = None
-    latest_action = None
     def publish(phase):
         record = {**metadata, "phase": phase, "updated": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-                  "latest_op": latest_op, "latest_action": latest_action, "requests": sum(calls.values())}
+                  "latest_op": broker.latest_op if broker else None, "latest_action": broker.latest_action if broker else None,
+                  "requests": sum(broker.calls.values()) if broker else 0}
+        if arena:
+            record["mirror_source"] = arena.name
+        if broker and broker.decision:
+            record["decision"] = broker.decision
         if samples:
             record.update({key: samples[-1][key] for key in ("t", "players", "wave", "own_hp", "enemy_hp")})
         staging.write_text(json_line(record))
         staging.replace(live)
 
     try:
+        (directory / "meta.json").write_text(json_line(metadata))
         publish("starting")
-        with Worker(files) as worker, contextlib.ExitStack() as stack:
-            worker.build()
+        with Events(directory) as events, built_player(files) as worker, contextlib.ExitStack() as stack:
             arena = stack.enter_context(Arena(alias, directory))
             initial = arena.sample()
             if initial["players"] != 1 or initial["own_hp"] <= 0 or initial["enemy_hp"] <= 0:
@@ -170,15 +268,16 @@ def play(files, alias, seconds, purpose, model=None):
                 raise LabError("arena requires an ordinary player in a strict attack game")
             trace = stack.enter_context((directory / "trace.jsonl").open("w", buffering=1))
             stderr = stack.enter_context((directory / "player.log").open("wb"))
-            player = Channel(worker.command(["python3", "-u", "player.py"]), stderr=stderr)
+            broker = PlayerBroker(arena, events, model)
+            player = Policy(worker, broker, stderr)
             stack.callback(player.close)
             start = time.monotonic()
+            events.start = start
             end = start + seconds
             next_sample = start + 2
             samples.append(dict(t=0.0, **initial))
             publish("playing")
             outcome = "timeout"
-            last_request = start
             while True:
                 now = time.monotonic()
                 if now >= next_sample or now >= end:
@@ -193,38 +292,12 @@ def play(files, alias, seconds, purpose, model=None):
                     if now >= end:
                         break
                     next_sample = now + 2
-                try:
-                    line = player.line(max(0, min(next_sample, end) - time.monotonic()))
-                    if line is None:
-                        continue
-                    q = json.loads(line)
-                    if not isinstance(q, dict) or not isinstance(q.get("op"), str):
-                        raise ValueError("expected an object with op")
-                except (EOFError, ValueError) as exc:
-                    raise CandidateError(f"player protocol failed: {exc}") from exc
-
+                pair = player.step(min(next_sample, end) - time.monotonic(), end)
+                if pair is None:
+                    continue
+                q, reply = pair
                 op = q["op"]
-                latest_op = op[:64]
-                calls[op[:64]] += 1
-                if op == "reason" and model is not None:
-                    # Text only. Neither credentials nor training tools enter the worker.
-                    text = str(q.get("prompt", ""))[:18000]
-                    if not text or calls[op] > 12 or end - time.monotonic() < 3:
-                        reply = {"error": "no live inference budget left for this match"}
-                    else:
-                        try:
-                            reply = {"text": model.chat([{"role": "user", "content": text}],
-                                                        max_tokens=650, timeout=min(18, end-time.monotonic()))}
-                        except LabError as error:
-                            reply = {"error": str(error)[:300]}
-                elif op in READS or op in ACTIONS:
-                    reply = arena.call(q)
-                else:
-                    reply = {"error": "unavailable operation"}
-                if isinstance(reply, dict) and "error" in reply:
-                    errors[str(reply["error"])[:140]] += 1
                 if op in ACTIONS:
-                    latest_action = op
                     line = bounded_record(q, reply, time.monotonic()-start) + "\n"
                     if trace_size < 2_000_000:
                         trace.write(line)
@@ -235,17 +308,12 @@ def play(files, alias, seconds, purpose, model=None):
                 if op in READS and now - last_observed.get(op, -10) >= .5:
                     observations.append(bounded_record(q, reply, now-start))
                     last_observed[op] = now
-                try:
-                    player.send(json.dumps(reply, separators=(",", ":"), allow_nan=False))
-                except (EOFError, TimeoutError) as exc:
-                    raise CandidateError("player stopped receiving observations") from exc
-                # Limit the request stream to ordinary client update frequency.
-                time.sleep(max(0, 0.03 - (time.monotonic() - last_request)))
-                last_request = time.monotonic()
-            if not (calls.keys() & (READS | ACTIONS)):
+            if not (broker.calls.keys() & (READS | ACTIONS)):
                 raise CandidateError("player made no game observations or actions")
             report = {**metadata, **summarize(samples, outcome), "duration": samples[-1]["t"],
-                      "requests": dict(calls), "action_errors": errors.most_common(5)}
+                      "requests": dict(broker.calls), "action_errors": broker.errors.most_common(5)}
+            if broker.decision:
+                report["decision"] = broker.decision
     except (Exception, KeyboardInterrupt) as exc:
         report = {**metadata, "outcome": "invalid" if isinstance(exc, CandidateError) else "interrupted",
                   "error": str(exc)[:1600]}

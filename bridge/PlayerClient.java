@@ -35,6 +35,10 @@ public final class PlayerClient implements ApplicationListener {
     private boolean disconnected;
     private final Vec2 velocity = new Vec2();
     private final ArrayDeque<Frame> frames = new ArrayDeque<>();
+    private final ArrayDeque<String> chat = new ArrayDeque<>();
+    private final WatchFeed feed = new WatchFeed();
+    private final String name, host;
+    private final int port;
     private byte[] worldStream;
     private long sequence;
     private record Frame(long sequence, String type, byte[] payload) {}
@@ -51,9 +55,15 @@ public final class PlayerClient implements ApplicationListener {
     };
     Tile destination, mining, aiming;
 
+    private PlayerClient(String[] args) {
+        name = args.length > 0 ? args[0] : "LabPlayer";
+        port = args.length > 1 ? Integer.parseInt(args[1]) : 6567;
+        host = args.length > 2 ? args[2] : "127.0.0.1";
+    }
+
     public static void main(String[] args) {
         Vars.platform = new Platform() {};
-        PlayerClient app = new PlayerClient();
+        PlayerClient app = new PlayerClient(args);
         Vars.net = new Net(platform.getNet()) {
             @Override public void handleClientReceived(Packet packet) {
                 app.capture(packet);
@@ -99,7 +109,7 @@ public final class PlayerClient implements ApplicationListener {
         content.init();
         bases.load();
         player = Player.create();
-        player.name = "LabPlayer";
+        player.name = name;
         player.color.set(Color.valueOf("2cabfe"));
         Core.settings.put("name", player.name);
 
@@ -160,10 +170,16 @@ public final class PlayerClient implements ApplicationListener {
         net.handleClient(KickCallPacket2.class, packet -> disconnected = true);
         // Rendering these packets needs a UI; they do not change playable world state.
         net.handleClient(SendMessageCallPacket.class, packet -> {});
-        net.handleClient(SendMessageCallPacket2.class, packet -> {});
+        net.handleClient(SendMessageCallPacket2.class, packet -> {
+            if (packet.unformatted != null && packet.playersender != player) {
+                if (chat.size() == 64) chat.removeFirst();
+                chat.addLast(packet.unformatted);
+            }
+        });
 
         Threads.daemon(this::serve);
-        net.connect("127.0.0.1", 6567, () -> {});
+        feed.start();
+        net.connect(host, port, () -> {});
     }
 
     private void serve() {
@@ -188,15 +204,22 @@ public final class PlayerClient implements ApplicationListener {
     boolean connected() { return loaded && !disconnected && net.client() && state.isGame(); }
     boolean deadConnection() { return disconnected; }
 
+    Jval drainChat() {
+        Jval messages = Jval.newArray();
+        while (!chat.isEmpty()) messages.add(chat.removeFirst());
+        return messages;
+    }
+
     private void capture(Packet packet) {
         Class<?> type = packet.getClass();
         if (!loaded || !packet.allow(false) || !type.getPackageName().equals("mindustry.gen")) return;
-        // The stock server filters entity snapshots per receiving team under fog.
-        if (state.rules.fog && !(packet instanceof EntitySnapshotCallPacket)) return;
         Field field = packetBody.get(type);
         if (field == null) return;
         try {
             byte[] payload = (byte[])field.get(packet);
+            feed.packet(packet, payload);
+            // The SDK's raw packet view stays restricted to team-filtered entities under fog.
+            if (state.rules.fog && !(packet instanceof EntitySnapshotCallPacket)) return;
             if (frames.size() == 96) frames.removeFirst();
             frames.addLast(new Frame(++sequence, type.getSimpleName(), payload));
         } catch (IllegalAccessException e) {
@@ -228,6 +251,7 @@ public final class PlayerClient implements ApplicationListener {
     }
 
     @Override public void update() {
+        if (connected()) feed.update();
         if (!connected() || player.dead()) return;
         Unit u = player.unit();
         Core.camera.position.set(u.x, u.y);

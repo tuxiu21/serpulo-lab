@@ -11,7 +11,7 @@ import urllib.request
 from .arena import play
 from .common import ARENA, DATA, JAR_SHA, JAR_URL, ROOT, TRAINING, WORKER, LabError
 from .model import Model
-from .sandbox import OWNER, Worker, remove
+from .sandbox import OWNER, Worker, remove_owned
 from .state import Store, controller_active, exclusive
 from .training import round_once
 
@@ -36,12 +36,7 @@ def setup():
 
 def cleanup():
     (DATA / "live.json").unlink(missing_ok=True)
-    found = subprocess.run(["docker", "ps", "-aq", "--filter", f"label=serpulo-lab.owner={OWNER}"],
-                           capture_output=True, text=True, timeout=15)
-    if found.returncode:
-        raise LabError(found.stderr.strip()[:500] or "Docker daemon unavailable")
-    for cid in found.stdout.split():
-        remove(cid)
+    remove_owned(OWNER)
 
 
 def show_status(store):
@@ -92,9 +87,23 @@ def main():
     audit.add_argument("--repeats", type=int, default=3)
     rollback = sub.add_parser("rollback")
     rollback.add_argument("--to", metavar="VERSION")
-    for command in (history, train, practice, rollback):
+    debug = sub.add_parser("debug", help="open the local debug window and training broadcast")
+    debug.add_argument("--port", type=int, default=8765, help="local web window")
+    debug.add_argument("--watch-port", type=int, default=6567, help="read-only game broadcast")
+    debug.add_argument("--game-port", type=int, default=6568, help="personal interactive game")
+    debug.add_argument("--interactive", action="store_true", help="start a personal game on launch")
+    debug.add_argument("--arena", choices=TRAINING, default="A", help="initial personal game")
+    for command in (history, train, practice, rollback, debug):
         command.add_argument("--profile", choices=("standard", "quick"), default="standard")
     args = parser.parse_args()
+    if args.action == "debug":
+        from .debugger import serve
+        ports = {args.port, args.watch_port, args.game_port}
+        if len(ports) != 3 or not all(1 <= p <= 65535 for p in ports):
+            parser.error("choose three different ports between 1 and 65535")
+        with exclusive("debug"):
+            serve(args)
+        return
     if args.action == "train" and (args.rounds < 1 or args.steps < 1):
         parser.error("rounds and steps must be positive")
     if args.action == "practice" and args.seconds < 1 or args.action == "audit" and args.repeats < 1:
