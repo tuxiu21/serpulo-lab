@@ -16,7 +16,7 @@ from lab.model import Model
 from lab.sandbox import IMPORT_CHECK, check_sources, source_id, source_path
 from lab.state import Store
 from lab.training import (
-    EDIT_SCRIPT, WRITE_SCRIPT, check_general, compact_history, compare, comparison,
+    EDIT_SCRIPT, WRITE_SCRIPT, _detect_repeat_cycle, check_general, compact_history, compare, comparison,
     develop, parse_call, practice, round_once,
 )
 
@@ -334,6 +334,118 @@ class DeveloperTests(unittest.TestCase):
             self.assertIn("Repeated identical write call (2x in a row)", fb2.get("warning", ""))
             fb3 = json.loads(seen_messages[3][-1]["content"])
             self.assertIn("blocked repeated identical write call (3x in a row)", fb3["result"]["error"])
+
+    def test_failing_repeat_calls_periodic_loops_and_duplicate_failed_practice_guard(self):
+        # Pure cycle detector checks (periods 1, 2, 3 and None parse-error isolation).
+        self.assertIsNone(_detect_repeat_cycle([], "A"))
+        self.assertEqual(_detect_repeat_cycle(["A"], "A"), ("warn", 1, 2))
+        self.assertEqual(_detect_repeat_cycle(["A", "A"], "A"), ("block", 1, 3))
+        self.assertEqual(_detect_repeat_cycle(["A", "B", "A"], "B"), ("warn", 2, 2))
+        self.assertEqual(_detect_repeat_cycle(["A", "B", "A", "B"], "A"), ("block", 2, 3))
+        self.assertEqual(_detect_repeat_cycle(["A", "B", "A", "B", "A"], "B"), ("block", 2, 3))
+        self.assertEqual(_detect_repeat_cycle(["A", "B", "C", "A", "B"], "C"), ("warn", 3, 2))
+        self.assertEqual(_detect_repeat_cycle(["A", "B", "C", "A", "B", "C"], "A"), ("block", 3, 3))
+        self.assertIsNone(_detect_repeat_cycle(["A", None, "A", None], "A"))
+
+        # End-to-end develop(): repeated failing shell calls are NOT reset by CandidateError,
+        # duplicate failed practice on unchanged source is blocked without running practice(),
+        # alternating 2-step shell+practice loops are blocked, and repeated failed practices warn.
+        with tempfile.TemporaryDirectory() as temp, patch("lab.state.DATA", Path(temp)), patch("lab.training.DATA", Path(temp)):
+            store = Store()
+            self.addCleanup(store.db.close)
+            r1, parent = store.begin("standard")
+            state = {"files": dict(store.files(parent))}
+            seen_messages = []
+            ws_calls = []
+            practice_calls = []
+
+            class FakeWorker:
+                def __init__(self, files, **kw):
+                    self._files = dict(files)
+                def __enter__(self):
+                    return self
+                def __exit__(self, *exc):
+                    pass
+                def snapshot(self):
+                    return dict(state["files"])
+                def build(self):
+                    pass
+
+            def tc(cid, name, args):
+                return {"tool_calls": [{"id": cid, "function": {"name": name, "arguments": json.dumps(args)}}]}
+
+            bad_shell = {"command": "python3 -c 'raise ValueError(1)'"}
+            probe_shell = {"command": "echo probe"}
+            calls = iter([
+                # 1-3: repeated identical failing shell calls (3rd must be blocked before workspace_call)
+                tc("c1", "shell", bad_shell),
+                tc("c2", "shell", bad_shell),
+                tc("c3", "shell", bad_shell),
+                # 4-8: alternating 2-step loop (probe_shell -> practice A) where practice fails;
+                # step 6 (2nd practice on same failed version) must be blocked by duplicate-failed-practice guard,
+                # and step 7 (probe_shell, 5th element of [S, P, S, P, S]) must be blocked by 2-step cycle guard!
+                tc("c4", "shell", probe_shell),
+                tc("c5", "practice", {"arena": "A", "seconds": 10}),
+                tc("c6", "shell", probe_shell),
+                tc("c7", "practice", {"arena": "A", "seconds": 10}),
+                tc("c8", "shell", probe_shell),
+                # 9-12: 2 more distinct failing practices (total 3 consecutive failing practices) -> stop-probing warning
+                tc("c9", "write", {"path": "player.py", "content": "# probe 2\n"}),
+                tc("c10", "practice", {"arena": "A", "seconds": 10}),
+                tc("c11", "write", {"path": "player.py", "content": "# probe 3\n"}),
+                tc("c12", "practice", {"arena": "A", "seconds": 10}),
+                # 13-14: fix policy and submit
+                tc("c13", "write", {"path": "player.py", "content": "# working policy\n"}),
+                tc("c14", "submit", {"hypothesis": "h", "change": "c", "expected": "e"}),
+            ])
+
+            class FakeModel:
+                def completion(self, messages, tools=None):
+                    seen_messages.append([dict(m) for m in messages])
+                    return next(calls)
+
+            def fake_workspace_call(dev, call):
+                ws_calls.append(call)
+                if call["tool"] == "shell" and "raise ValueError" in call["command"]:
+                    raise CandidateError("exit 1: ValueError")
+                if call["tool"] == "write":
+                    state["files"][call["path"]] = call["content"]
+                    return "saved " + call["path"]
+                return "ok\n"
+
+            def fake_practice(dev, model, arena, duration, practices, st):
+                snap = dev.snapshot()
+                ver = st.version(snap)
+                practice_calls.append((ver, arena))
+                practices.append("m-" + ver[:6])
+                return {"report": {"error": "player protocol failed: exit=0"}, "version": ver}
+
+            with patch("lab.training.Worker", FakeWorker), patch("lab.training.workspace_call", fake_workspace_call), \
+                 patch("lab.training.practice", fake_practice), redirect_stdout(io.StringIO()):
+                files, draft = develop(store, FakeModel(), r1, "standard", parent, "ctx", max_steps=16)
+
+            self.assertEqual(files["player.py"], "# working policy\n")
+            self.assertEqual(draft["hypothesis"], "h")
+            # bad_shell only ran twice (c1, c2); c3 was blocked before workspace_call.
+            bad_runs = [c for c in ws_calls if c == {"tool": "shell", **bad_shell}]
+            self.assertEqual(len(bad_runs), 2)
+            # probe_shell only ran twice (c4, c6); c8 was blocked by period-2 cycle guard.
+            probe_runs = [c for c in ws_calls if c == {"tool": "shell", **probe_shell}]
+            self.assertEqual(len(probe_runs), 2)
+            # c7 (duplicate failed practice on unchanged source) did NOT invoke fake_practice!
+            self.assertEqual(len(practice_calls), 3)
+
+            fb2 = json.loads(seen_messages[2][-1]["content"])
+            self.assertIn("Repeated identical shell call (2x in a row)", fb2.get("warning", ""))
+            fb3 = json.loads(seen_messages[3][-1]["content"])
+            self.assertIn("blocked repeated identical shell call (3x in a row)", fb3["result"]["error"])
+            fb7 = json.loads(seen_messages[7][-1]["content"])
+            self.assertIn("blocked duplicate practice", fb7["result"]["error"])
+            self.assertIn("Repeated identical 2-step tool-call loop", fb7.get("warning", ""))
+            fb8 = json.loads(seen_messages[8][-1]["content"])
+            self.assertIn("blocked repeated 2-step tool-call loop", fb8["result"]["error"])
+            fb12 = json.loads(seen_messages[12][-1]["content"])
+            self.assertIn("Multiple practice runs failed with player errors", fb12.get("warning", ""))
 
     def test_import_check_catches_missing_module_without_executing_player(self):
         import subprocess, sys

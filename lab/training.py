@@ -395,6 +395,31 @@ def initial_workspace_summary(parent_files):
     return manifest, inline
 
 
+def _detect_repeat_cycle(history, call_sig):
+    """Detect repeated identical calls (period 1) or alternating loops (periods 2-3)."""
+    seq = history + [call_sig]
+    streak = 0
+    for sig in reversed(seq):
+        if sig == call_sig:
+            streak += 1
+        else:
+            break
+    if streak >= 3:
+        return "block", 1, streak
+    if streak == 2:
+        return "warn", 1, 2
+    for period in (2, 3):
+        if len(seq) >= 2 * period + 1:
+            tail = seq[-(2 * period + 1):]
+            if all(s is not None for s in tail) and all(tail[j] == tail[j - period] for j in range(period, len(tail))):
+                return "block", period, 3
+        if len(seq) >= 2 * period:
+            tail = seq[-(2 * period):]
+            if all(s is not None for s in tail) and tail[:period] == tail[period:]:
+                return "warn", period, 2
+    return None
+
+
 def develop(store, model, number, profile, parent, context, max_steps):
     parent_files = store.files(parent)
     history = []
@@ -418,11 +443,12 @@ def develop(store, model, number, profile, parent, context, max_steps):
         }, ensure_ascii=False)},
     ]
     practices = []
-    practiced_pairs = set()
+    practiced_pairs = {}
     failed_versions = set()
+    failed_practice_streak = 0
+    total_failed_practices = 0
     last_good_files = None
-    last_call_sig = None
-    repeat_streak = 0
+    call_history = []
     directory = DATA / "rounds" / str(number)
     directory.mkdir(parents=True, exist_ok=True)
     with Worker(parent_files) as dev, (directory / "developer.jsonl").open("a") as trace:
@@ -438,22 +464,26 @@ def develop(store, model, number, profile, parent, context, max_steps):
             # The candidate's text is data, and only a single scoped tool call is dispatched.
             messages.append(assistant)
             tool = None
-            step_repeated = False
+            call_sig = None
+            repeat_info = None
+            practice_failed = False
             try:
                 call = model_call(assistant, native)
                 tool = call["tool"]
                 print(f"  developer {i+1}/{max_steps}: {tool}", flush=True)
                 call_sig = json.dumps(call, sort_keys=True, ensure_ascii=False)
-                if call_sig == last_call_sig:
-                    repeat_streak += 1
-                    step_repeated = True
-                else:
-                    last_call_sig = call_sig
-                    repeat_streak = 0
-                if repeat_streak >= 2:
+                repeat_info = _detect_repeat_cycle(call_history, call_sig)
+                call_history.append(call_sig)
+                if repeat_info and repeat_info[0] == "block":
+                    _, period, count = repeat_info
+                    if period == 1:
+                        raise ValueError(
+                            f"blocked repeated identical {tool} call ({count}x in a row); "
+                            "stop repeating and choose a different action (edit code, inspect logs, run practice, or submit)"
+                        )
                     raise ValueError(
-                        f"blocked repeated identical {tool} call ({repeat_streak + 1}x in a row); "
-                        "stop repeating and choose a different action (edit code, inspect logs, run practice, or submit)"
+                        f"blocked repeated {period}-step tool-call loop ({tool} repeating identical cycle); "
+                        "stop repeating the same sequence and change your code or approach"
                     )
                 if tool in WORKSPACE_TOOLS:
                     result = workspace_call(dev, call)
@@ -465,19 +495,36 @@ def develop(store, model, number, profile, parent, context, max_steps):
                     if call["arena"] not in TRAINING:
                         raise ValueError("practice arenas: A, B")
                     duration = max(10, min(600, int(call.get("seconds", 35))))
+                    cur_ver = source_id(dev.snapshot())
+                    pair = (cur_ver, call["arena"])
+                    prior_runs = practiced_pairs.get(pair, 0)
+                    if prior_runs >= 1 and cur_ver in failed_versions:
+                        raise ValueError(
+                            f"blocked duplicate practice: unchanged source {cur_ver[:10]} already failed practice on arena "
+                            f"{call['arena']}; fix player.py before practicing again"
+                        )
+                    if prior_runs >= 2:
+                        raise ValueError(
+                            f"blocked duplicate practice: unchanged source {cur_ver[:10]} already practiced {prior_runs}x "
+                            f"on arena {call['arena']}; modify code before practicing again"
+                        )
                     result = practice(dev, model, call["arena"], duration, practices, store)
                     allowed_versions.add(result["version"])
                     pair = (result["version"], call["arena"])
-                    if pair in practiced_pairs:
+                    if practiced_pairs.get(pair, 0) >= 1:
                         result["note"] = "identical source already practiced on this arena; modify code before practicing again"
-                    practiced_pairs.add(pair)
+                    practiced_pairs[pair] = practiced_pairs.get(pair, 0) + 1
                     if "error" not in result.get("report", {}):
                         failed_versions.discard(result["version"])
+                        failed_practice_streak = 0
                         snap = store.files(result["version"])
                         if snap != parent_files:
                             last_good_files = snap
                     else:
                         failed_versions.add(result["version"])
+                        failed_practice_streak += 1
+                        total_failed_practices += 1
+                        practice_failed = True
                 elif tool == "submit":
                     summary = {k: str(call[k])[:1400] for k in ("hypothesis", "change", "expected")}
                     check_general(summary)
@@ -487,9 +534,8 @@ def develop(store, model, number, profile, parent, context, max_steps):
                 else:
                     raise ValueError("unknown tool")
             except (CandidateError, ValueError, KeyError, TypeError) as error:
-                if not step_repeated:
-                    last_call_sig = None
-                    repeat_streak = 0
+                if call_sig is None:
+                    call_history.append(None)
                 result = {"error": str(error)[:3500]}
                 print(f"  development feedback: {str(error)[:240]}", flush=True)
             trace.write(json.dumps({"step": i+1, "result": result}, ensure_ascii=False)+"\n")
@@ -500,12 +546,25 @@ def develop(store, model, number, profile, parent, context, max_steps):
             if isinstance(result, str) and result.startswith("unchanged "):
                 warnings.append("write made no change because the file already had identical content; "
                                 "make a targeted edit or move on to practice/submit.")
-            if step_repeated and repeat_streak == 1:
-                warnings.append(f"Repeated identical {tool} call (2x in a row). "
-                                "Do not repeat unchanged calls; choose a different action.")
+            if isinstance(result, dict) and result.get("note"):
+                warnings.append(result["note"])
+            if repeat_info and repeat_info[0] == "warn":
+                _, period, _ = repeat_info
+                if period == 1:
+                    warnings.append(f"Repeated identical {tool} call (2x in a row). "
+                                    "Do not repeat unchanged calls; choose a different action.")
+                else:
+                    warnings.append(f"Repeated identical {period}-step tool-call loop (2 cycles in a row). "
+                                    "Change your code or approach instead of repeating the same cycle.")
+            if practice_failed and (failed_practice_streak >= 3 or (total_failed_practices >= 4 and last_good_files is None)):
+                warnings.append("Multiple practice runs failed with player errors; stop running throwaway probes and edit "
+                                "the real playable policy in /work (the initial champion source is in your first user message).")
+            if steps_left in (16, 12) and last_good_files is None:
+                warnings.append(f"No modified playable policy has passed practice yet ({steps_left} steps left): stop probing, "
+                                "implement a targeted improvement to the incumbent's modules, and test it with practice.")
             if steps_left <= 6:
-                warnings.append("Few steps left: stop probing, ensure player.py is your complete playable "
-                                "policy (not a temporary probe), verify with practice, and call submit.")
+                warnings.append("Few steps left: ensure player.py is your improved playable policy (not a temporary probe you "
+                                "wrote earlier this round), verify with practice, and call submit only with real changes over the champion.")
             if warnings:
                 payload["warning"] = " ".join(warnings)
             payload["result"] = result
