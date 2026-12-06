@@ -31,11 +31,12 @@ Available tools: read, edit, write, delete, shell, game, run, reply.
 
 
 class Interactive:
-    def __init__(self, directory, alias, port, files):
+    def __init__(self, directory, alias, port, files, bind="127.0.0.1"):
         self.id = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S") + "-" + uuid.uuid4().hex[:8]
         self.directory = directory / self.id
         self.directory.mkdir(parents=True)
         self.files = files
+        self.bind = bind
         self.meta = {"id": self.id, "purpose": "interactive", "arena": alias, "port": port,
                      "version": source_id(files), "created": datetime.now(timezone.utc).isoformat(timespec="seconds")}
         (self.directory / "meta.json").write_text(compact(self.meta))
@@ -63,7 +64,8 @@ class Interactive:
         outcome = "closed"
         try:
             with Events(self.directory) as self.events, Worker(self.files, owner=DEBUG_OWNER) as self.dev, \
-                    Arena(self.meta["arena"], self.directory, interactive_port=self.meta["port"]) as self.arena:
+                    Arena(self.meta["arena"], self.directory, interactive_port=self.meta["port"],
+                          interactive_bind=self.bind) as self.arena:
                 try:
                     try:
                         model = Model()

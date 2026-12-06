@@ -116,8 +116,8 @@ def isolation(name, memory, cpus, *, network="none", owner=OWNER):
             "--log-driver", "none"]
 
 
-def publish_game(port):
-    return [arg for proto in ("tcp", "udp") for arg in ("-p", f"127.0.0.1:{port}:6567/{proto}")]
+def publish_game(port, bind="127.0.0.1"):
+    return [arg for proto in ("tcp", "udp") for arg in ("-p", f"{bind}:{port}:6567/{proto}")]
 
 
 def remove_owned(owner):

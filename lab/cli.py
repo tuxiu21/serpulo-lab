@@ -93,6 +93,7 @@ def main():
     rollback = sub.add_parser("rollback")
     rollback.add_argument("--to", metavar="VERSION")
     debug = sub.add_parser("debug", help="open the local debug window and training broadcast")
+    debug.add_argument("--bind", default="127.0.0.1", help="interface to bind web, watch, and interactive ports")
     debug.add_argument("--port", type=int, default=8765, help="local web window")
     debug.add_argument("--watch-port", type=int, default=6567, help="read-only game broadcast")
     debug.add_argument("--game-port", type=int, default=6568, help="personal interactive game")

@@ -219,7 +219,7 @@ function renderAccess() {
   const status = isGame ? interactive.phase || "waiting" : broadcast.phase || "waiting";
   row.append(
     el("span", isGame ? "互动服务器" : "只读转播", "label"),
-    el("code", "127.0.0.1:" + (isGame ? state.gamePort || 6568 : state.watchPort || 6567)),
+    el("code", (location.hostname || "127.0.0.1") + ":" + (isGame ? state.gamePort || 6568 : state.watchPort || 6567)),
     el("small", label(status), ["live", "standby", "working"].includes(status) ? "live" : ""),
   );
   if (isGame && (!interactive.id || status === "ended")) {

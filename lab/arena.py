@@ -74,7 +74,7 @@ SAMPLE = """
 
 
 class Arena:
-    def __init__(self, alias, directory, *, interactive_port=None):
+    def __init__(self, alias, directory, *, interactive_port=None, interactive_bind="127.0.0.1"):
         self.asset, self.title = MAPS[alias]
         self.directory = directory
         self.name = docker_name("arena")
@@ -82,6 +82,7 @@ class Arena:
         self.winner = None
         self.stack = contextlib.ExitStack()
         self.port = interactive_port
+        self.bind = interactive_bind
         self.bridge_lock = threading.RLock()
 
     def __enter__(self):
@@ -91,7 +92,7 @@ class Arena:
             options = isolation(self.name, "1280m", "2", network="bridge" if self.port else "none",
                                 owner=DEBUG_OWNER if self.port else OWNER)
             if self.port:
-                options += publish_game(self.port)
+                options += publish_game(self.port, self.bind)
             self.server = Channel(["docker", "run", "-i", *options,
                                    "--tmpfs", "/match:rw,exec,nosuid,nodev,size=192m,uid=10001,gid=10001,mode=0700",
                                    ARENA, self.asset], log)

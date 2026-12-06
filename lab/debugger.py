@@ -19,9 +19,10 @@ ASSETS = {"/": ("index.html", "text/html"), "/debug.js": ("debug.js", "text/java
 class Window:
     def __init__(self, args):
         self.args = args
+        self.bind = getattr(args, "bind", "127.0.0.1")
         self.directory = DATA / "debug"
         self.directory.mkdir(parents=True, exist_ok=True)
-        self.broadcast = Broadcast(args.watch_port, self.directory)
+        self.broadcast = Broadcast(args.watch_port, self.directory, self.bind)
         self.session = None
         self.lock = threading.Lock()
 
@@ -36,7 +37,7 @@ class Window:
                 files = store.files(store.champion(self.args.profile))
             finally:
                 store.db.close()
-            self.session = Interactive(self.directory / "matches", arena, self.args.game_port, files)
+            self.session = Interactive(self.directory / "matches", arena, self.args.game_port, files, self.bind)
             self.session.thread.start()
             return self.session.status()
 
@@ -101,8 +102,11 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(data)
 
     def local_request(self):
-        host = self.headers.get("Host")
-        return host in {f"{name}:{self.server.server_port}" for name in ("localhost", "127.0.0.1")}
+        host = self.headers.get("Host") or ""
+        bind = getattr(self.server.window, "bind", "127.0.0.1")
+        if bind in ("127.0.0.1", "localhost"):
+            return host in {f"{name}:{self.server.server_port}" for name in ("localhost", "127.0.0.1")}
+        return bool(host) and "/" not in host and "\\" not in host
 
     def do_GET(self):
         if not self.local_request():
@@ -140,13 +144,15 @@ class Handler(BaseHTTPRequestHandler):
 def serve(args):
     if not (DATA / "lab.sqlite3").is_file():
         raise LabError("请先运行 ./labctl setup")
-    with ThreadingHTTPServer(("127.0.0.1", args.port), Handler) as server:
+    bind = getattr(args, "bind", "127.0.0.1")
+    with ThreadingHTTPServer((bind, args.port), Handler) as server:
         remove_owned(DEBUG_OWNER)
         window = server.window = Window(args)
         window.broadcast.thread.start()
         with contextlib.closing(window):
             if args.interactive:
                 window.start(args.arena)
-            print(f"调试窗口 http://127.0.0.1:{args.port}/  |  训练转播 127.0.0.1:{args.watch_port}"
-                  f"  |  互动局 127.0.0.1:{args.game_port}", flush=True)
+            display = "127.0.0.1" if bind == "0.0.0.0" else bind
+            print(f"调试窗口 http://{display}:{args.port}/ (bind {bind})  |  训练转播 {display}:{args.watch_port}"
+                  f"  |  互动局 {display}:{args.game_port}", flush=True)
             server.serve_forever()

@@ -12,7 +12,7 @@ from .state import controller_active
 
 
 @contextlib.contextmanager
-def relay(source, port, log):
+def relay(source, port, log, bind="127.0.0.1"):
     if not re.fullmatch(r"serpulo-arena-[a-f0-9]{12}", source):
         raise ValueError("invalid broadcast source")
     name = docker_name("mirror")
@@ -33,7 +33,7 @@ def relay(source, port, log):
         try:
             channel = Channel(["docker", "run", "--rm", "-i", *isolation(name, "448m", "1", network="bridge",
                                                                          owner=DEBUG_OWNER),
-                               *publish_game(port), "-w", "/tmp", "--entrypoint", "/opt/java/openjdk/bin/java", ARENA,
+                               *publish_game(port, bind), "-w", "/tmp", "--entrypoint", "/opt/java/openjdk/bin/java", ARENA,
                                "-Xmx256m", "-XX:ActiveProcessorCount=2", "-cp", "/opt/serpulo/client:/opt/serpulo/server.jar",
                                "lab.MirrorRelay"], stdin=reader.stdout, log=log)
         finally:
@@ -50,8 +50,8 @@ def live_game():
 
 
 class Broadcast:
-    def __init__(self, port, directory):
-        self.port, self.directory = port, directory
+    def __init__(self, port, directory, bind="127.0.0.1"):
+        self.port, self.directory, self.bind = port, directory, bind
         self.stop = threading.Event()
         self.status = {"phase": "waiting"}
         self.thread = threading.Thread(target=self.follow, name="training-broadcast")
@@ -67,7 +67,7 @@ class Broadcast:
             meta = {"id": match["id"], "port": self.port}
             self.status = {**meta, "phase": "starting"}
             try:
-                with (self.directory / "mirror.log").open("w") as log, relay(source, self.port, log) as channel:
+                with (self.directory / "mirror.log").open("w") as log, relay(source, self.port, log, self.bind) as channel:
                     start = time.monotonic()
                     while not self.stop.is_set() and live_game().get("mirror_source") == source:
                         if channel.line(.3) == "MIRROR_READY":
