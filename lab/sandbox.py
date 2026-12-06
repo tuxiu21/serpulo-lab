@@ -185,6 +185,29 @@ print(json.dumps(files, ensure_ascii=False))
 """
 
 
+IMPORT_CHECK = """
+import ast, importlib.util
+from pathlib import Path
+src = Path('player.py').read_text(encoding='utf-8')
+tree = ast.parse(src, 'player.py')
+if 'sys.path' in src:
+    raise SystemExit(0)
+missing = set()
+for node in tree.body:
+    if isinstance(node, ast.Import):
+        for alias in node.names:
+            top = alias.name.split('.')[0]
+            if importlib.util.find_spec(top) is None:
+                missing.add(alias.name)
+    elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+        top = node.module.split('.')[0]
+        if importlib.util.find_spec(top) is None:
+            missing.add(node.module)
+if missing:
+    raise SystemExit('missing top-level imports in player.py: ' + ', '.join(sorted(missing)))
+"""
+
+
 class Worker:
     def __init__(self, files, *, owner=OWNER):
         check_sources(files)
@@ -259,3 +282,4 @@ class Worker:
     def build(self):
         self.exec(["sh", "build.sh"], timeout=45)
         self.exec(["python3", "-m", "py_compile", "player.py"])
+        self.exec(["python3", "-c", IMPORT_CHECK], timeout=15)

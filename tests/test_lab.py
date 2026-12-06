@@ -13,9 +13,9 @@ from unittest.mock import Mock, patch
 from lab.arena import Arena, CandidateMatchError, play, prune_matches, summarize
 from lab.common import CandidateError, LabError
 from lab.model import Model
-from lab.sandbox import check_sources, source_id, source_path
+from lab.sandbox import IMPORT_CHECK, check_sources, source_id, source_path
 from lab.state import Store
-from lab.training import check_general, compact_history, compare, comparison, parse_call, practice, round_once
+from lab.training import check_general, compact_history, compare, comparison, develop, parse_call, practice, round_once
 
 
 def result(arena, outcome="timeout", progress=0):
@@ -165,6 +165,111 @@ class DeveloperTests(unittest.TestCase):
             self.assertEqual(received[response["player.log"]], "own diagnostic")
             self.assertEqual(received[response["observations.jsonl"]], '{"op":"self"}\n')
 
+    def test_practice_preserves_single_line_player_log_over_48kb(self):
+        with tempfile.TemporaryDirectory() as temp, patch("lab.training.DATA", Path(temp)):
+            match = Path(temp) / "matches" / "longlog"
+            match.mkdir(parents=True)
+            body = "A" * 60000 + "TAIL_END\n"
+            (match / "player.log").write_text(body)
+            dev, ids = Mock(), []
+            dev.snapshot.return_value = {"player.py": "pass", "build.sh": "true"}
+            report = {"id": "longlog", "outcome": "timeout", "progress": 0.0}
+            with patch("lab.training.play", return_value=report):
+                store = Mock()
+                store.version.return_value = "v1"
+                response = practice(dev, None, "A", 10, ids, store)
+            self.assertIn("TAIL_END", response.get("stderr_tail", ""))
+            received = {args[0][-1]: args[1] for args, _ in dev.exec.call_args_list}
+            self.assertEqual(len(received[response["player.log"]]), 48000)
+            self.assertTrue(received[response["player.log"]].endswith("TAIL_END\n"))
+
+    def test_develop_history_files_warnings_duplicate_practice_and_failed_fallback(self):
+        with tempfile.TemporaryDirectory() as temp, patch("lab.state.DATA", Path(temp)), patch("lab.training.DATA", Path(temp)):
+            store = Store()
+            self.addCleanup(store.db.close)
+            prior_files = {"build.sh": "true\n", "player.py": "pass\n", "economy.py": "x = 1\n"}
+            prior_ver = store.version(prior_files)
+            r1, parent = store.begin("standard")
+            store.stage(r1, prior_ver, {})
+            store.finish(r1, "rejected", {"reason": "no improvement"})
+
+            r2, _ = store.begin("standard")
+            seed_build = store.files(parent)["build.sh"]
+            good_files = {"build.sh": seed_build, "player.py": "# good\n"}
+            bad_files = {"build.sh": seed_build, "player.py": "# broken\n"}
+            state = {"files": dict(store.files(parent))}
+            seen_messages = []
+
+            class FakeWorker:
+                def __init__(self, files, **kw):
+                    self._files = dict(files)
+                def __enter__(self):
+                    return self
+                def __exit__(self, *exc):
+                    pass
+                def snapshot(self):
+                    return dict(state["files"])
+                def build(self):
+                    pass
+
+            calls = iter([
+                {"tool_calls": [{"id": "c1", "function": {"name": "write", "arguments": json.dumps({"path": "player.py", "content": good_files["player.py"]})}}]},
+                {"tool_calls": [{"id": "c2", "function": {"name": "practice", "arguments": json.dumps({"arena": "A", "seconds": 10})}}]},
+                {"tool_calls": [{"id": "c3", "function": {"name": "practice", "arguments": json.dumps({"arena": "A", "seconds": 10})}}]},
+                {"tool_calls": [{"id": "c4", "function": {"name": "write", "arguments": json.dumps({"path": "player.py", "content": bad_files["player.py"]})}}]},
+                {"tool_calls": [{"id": "c5", "function": {"name": "practice", "arguments": json.dumps({"arena": "A", "seconds": 10})}}]},
+            ])
+
+            class FakeModel:
+                def completion(self, messages, tools=None):
+                    seen_messages.append([dict(m) for m in messages])
+                    return next(calls)
+
+            def fake_workspace_call(dev, call):
+                if call["tool"] == "write":
+                    state["files"][call["path"]] = call["content"]
+                    return "saved " + call["path"]
+                return "ok"
+
+            def fake_practice(dev, model, arena, duration, practices, st):
+                snap = dev.snapshot()
+                ver = st.version(snap)
+                practices.append("m-" + ver[:6])
+                if snap["player.py"] == bad_files["player.py"]:
+                    return {"report": {"error": "crashed"}, "version": ver}
+                return {"report": {"outcome": "timeout", "progress": 1.0}, "version": ver}
+
+            with patch("lab.training.Worker", FakeWorker), patch("lab.training.workspace_call", fake_workspace_call), \
+                 patch("lab.training.practice", fake_practice), redirect_stdout(io.StringIO()):
+                files, draft = develop(store, FakeModel(), r2, "standard", parent, "ctx", max_steps=5)
+
+            init_payload = json.loads(seen_messages[0][1]["content"])
+            self.assertEqual(init_payload["recent_experiments"][0]["files"], ["build.sh", "economy.py", "player.py"])
+            dup_feedback = json.loads(seen_messages[3][-1]["content"])
+            self.assertIn("identical source already practiced", dup_feedback["result"].get("note", ""))
+            self.assertIn("warning", dup_feedback)
+            self.assertEqual(files, good_files)
+            self.assertIn("last passing practice", draft["submission"])
+
+    def test_import_check_catches_missing_module_without_executing_player(self):
+        import subprocess, sys
+        with tempfile.TemporaryDirectory() as temp:
+            p = Path(temp)
+            (p / "economy.py").write_text("raise RuntimeError('must not execute')\n")
+            (p / "player.py").write_text("raise RuntimeError('must not execute')\nimport economy\nimport missing_mod_xyz\n")
+            bad = subprocess.run([sys.executable, "-c", IMPORT_CHECK], cwd=temp, capture_output=True, text=True)
+            self.assertNotEqual(bad.returncode, 0)
+            self.assertIn("missing_mod_xyz", bad.stderr)
+            self.assertNotIn("must not execute", bad.stderr)
+
+            (p / "player.py").write_text("import economy\ntry:\n    import optional_missing\nexcept ImportError:\n    pass\n")
+            ok = subprocess.run([sys.executable, "-c", IMPORT_CHECK], cwd=temp, capture_output=True, text=True)
+            self.assertEqual(ok.returncode, 0, ok.stderr)
+
+            (p / "player.py").write_text("import sys\nsys.path.insert(0, 'extra')\nimport dynamic_mod\n")
+            dyn = subprocess.run([sys.executable, "-c", IMPORT_CHECK], cwd=temp, capture_output=True, text=True)
+            self.assertEqual(dyn.returncode, 0, dyn.stderr)
+
     def test_compact_history_and_model_proxy(self):
         msgs = [{"role": "system", "content": "sys"}, {"role": "user", "content": "init"}]
         for i in range(14):
@@ -173,6 +278,14 @@ class DeveloperTests(unittest.TestCase):
         compact_history(msgs, keep_recent=4, budget=20000)
         self.assertIn("compacted", msgs[3]["content"])
         self.assertEqual(len(msgs[-1]["content"]), 6000)
+
+        # Tool-call arguments also count toward the compaction budget.
+        tc_msgs = [{"role": "system", "content": "sys"}, {"role": "user", "content": "init"}]
+        for i in range(6):
+            tc_msgs.append({"role": "assistant", "content": "", "tool_calls": [{"function": {"arguments": "a" * 4000}}]})
+            tc_msgs.append({"role": "tool", "content": "b" * 1500})
+        compact_history(tc_msgs, keep_recent=4, budget=20000)
+        self.assertIn("compacted", tc_msgs[3]["content"])
 
         with tempfile.TemporaryDirectory() as temp, patch("lab.model.ROOT", Path(temp)):
             (Path(temp) / "lab.local.json").write_text(json.dumps({

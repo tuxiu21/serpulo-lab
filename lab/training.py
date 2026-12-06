@@ -5,7 +5,7 @@ import threading
 
 from .arena import CandidateMatchError, play, prune_matches
 from .common import DATA, MAPS, TRAINING, CandidateError, LabError
-from .sandbox import Worker, source_path
+from .sandbox import Worker, source_id, source_path
 
 # Frozen evaluation policies. Quick has a separate champion and is never mixed with standard.
 PROFILES = {"quick": (("B",), 32, 1), "standard": (TRAINING, 480, 2)}
@@ -16,7 +16,7 @@ Multi-tile blocks: anchor (x,y) occupies [x+sizeOffset .. x+sizeOffset+size-1] w
 self: own unit {id,type,x,y,hp,maxHp,plans,buildPlans?,carry,item,canMineTier,capacity}, core {x,y,size,sizeOffset,items}, width,height,wave,waveSeconds,fog.
 units: optional team,id,offset,limit(<=256, default 64). buildings: optional team,block,offset,limit(<=256, default 64). Both return {rows,total}; paginate with offset if total>len(rows).
 area(x,y,radius<=12): {tiles:[{x,y,floor,overlay,ore?,block,rot?,anchorX?,anchorY?,solid,team?}]}.
-building(x,y): building or null. Own buildings expose items, liquids, power(0..1), powerBalance/powerProduced/powerNeeded(per sec), battery, config, progress, producing, payload, front, carried(belt items), linkX/linkY.
+building(x,y): building or null. Own buildings expose items, liquids, power(0..1), powerBalance/powerProduced/powerNeeded(per sec), battery, config, progress, producing, payload, front, carried(belt items), linkX/linkY. Under construction, block is "build1".."build9" until completed; config applies after completion.
 catalog(): list ordinary blocks, items, units and readable sensor names.
 block(name): size, sizeOffset, category, cost, rotate, hasPower/hasItems/hasLiquids, consumePower/powerProduction(per sec), consumeItems/consumeLiquids, craftTime, outputItems/outputLiquid, drillTier, laserRange, bridgeRange, range, ammoItems, plans(UnitFactory), upgrades(Reconstructor).
 sense(fields=[...],x,y) or sense(fields=[...],id=unit_id): ordinary game logic sensor readings for your own entities.
@@ -47,7 +47,8 @@ Engineering approach:
 - Prefer the edit tool for targeted changes instead of rewriting entire large files.
 - Choose one concrete, testable bottleneck per round based on recent reports and practice diagnostics (e.g. working conveyors into core, power grid generation & node links, feeding smelters & unit factories, configuring unit production, commanding squads to destroy enemy defenses & cores, scaling up tech tiers).
 - Always test edits with practice before submitting, inspect stderr_tail / failed_actions / gains, fix bugs, and reserve steps to run sh build.sh and call submit cleanly.
-- Practice executes player.py and returns stderr_tail, failed_actions, and full logs in /tmp/last-*. Keep one-off diagnostic output in /tmp.
+- Keep exploration brief (at most 1-2 quick probes if needed, then restore/build the real policy in player.py); never leave a throwaway probe as player.py when steps run low. Prior candidates' file lists appear in recent_experiments and can be inspected with read_version; reusable generic notes/helpers (no map data) may be kept in /work.
+- Practice snapshots /work (not /tmp), builds and runs player.py in a separate container, and copies logs into /tmp/last-player.log (last 48 KB; print short one-line records to stderr), /tmp/last-actions.jsonl, and /tmp/last-observations.jsonl (sampled 0.5s/op, entries >9 KB truncated to {t,op,truncated,prefix}). Keep one-off diagnostic files in /tmp.
 Use the supplied native function tools one at a time. If this provider exposes text only,
 send one tool call per turn. To write source code, put WRITE and its path on the
 first line, then the complete literal file on subsequent lines. No JSON escaping or code fences
@@ -233,10 +234,14 @@ def practice(dev, model, alias, duration, practices, store):
         tail = b""
         if path.is_file():
             with path.open("rb") as file:
-                if path.stat().st_size > 48000:
+                size = path.stat().st_size
+                if size > 48000:
                     file.seek(-48000, 2)
-                    file.readline()
-                tail = file.read(48000)
+                    raw = file.read(48000)
+                    nl = raw.find(b"\n")
+                    tail = raw[nl + 1:] if 0 <= nl < len(raw) - 1 else raw
+                else:
+                    tail = file.read(48000)
         text = tail.decode(errors="replace")
         tails[source] = text
         target = "/tmp/" + destination
@@ -308,7 +313,7 @@ def previous_feedback(detail, allowed, store):
 
 
 def compact_history(messages, keep_recent=10, budget=85000):
-    total = sum(len(str(m.get("content") or "")) for m in messages)
+    total = sum(len(str(m.get("content") or "")) + len(str(m.get("tool_calls") or "")) for m in messages)
     if total <= budget or len(messages) <= 2 + keep_recent:
         return
     for msg in messages[2:-keep_recent]:
@@ -343,10 +348,12 @@ def develop(store, model, number, profile, parent, context, max_steps):
     for row in store.history(profile, 7):
         if row["id"] == number:
             continue
+        entry = {k: row[k] for k in ("candidate", "status")} | previous_feedback(row["detail"], allowed_versions, store)
         if row["candidate"]:
             allowed_versions.add(row["candidate"])
-        history.append({k: row[k] for k in ("candidate", "status")} |
-                       previous_feedback(row["detail"], allowed_versions, store))
+            if store.has_version(row["candidate"]):
+                entry["files"] = sorted(store.files(row["candidate"]).keys())
+        history.append(entry)
     manifest, inline_sources = initial_workspace_summary(parent_files)
     messages = [
         {"role": "system", "content": SYSTEM + "\n" + PROTOCOL},
@@ -357,6 +364,8 @@ def develop(store, model, number, profile, parent, context, max_steps):
         }, ensure_ascii=False)},
     ]
     practices = []
+    practiced_pairs = set()
+    failed_versions = set()
     last_good_files = None
     directory = DATA / "rounds" / str(number)
     directory.mkdir(parents=True, exist_ok=True)
@@ -388,10 +397,17 @@ def develop(store, model, number, profile, parent, context, max_steps):
                     duration = max(10, min(600, int(call.get("seconds", 35))))
                     result = practice(dev, model, call["arena"], duration, practices, store)
                     allowed_versions.add(result["version"])
+                    pair = (result["version"], call["arena"])
+                    if pair in practiced_pairs:
+                        result["note"] = "identical source already practiced on this arena; modify code before practicing again"
+                    practiced_pairs.add(pair)
                     if "error" not in result.get("report", {}):
+                        failed_versions.discard(result["version"])
                         snap = store.files(result["version"])
                         if snap != parent_files:
                             last_good_files = snap
+                    else:
+                        failed_versions.add(result["version"])
                 elif tool == "submit":
                     summary = {k: str(call[k])[:1400] for k in ("hypothesis", "change", "expected")}
                     check_general(summary)
@@ -405,13 +421,20 @@ def develop(store, model, number, profile, parent, context, max_steps):
                 print(f"  development feedback: {str(error)[:240]}", flush=True)
             trace.write(json.dumps({"step": i+1, "result": result}, ensure_ascii=False)+"\n")
             trace.flush()
-            feedback = {"role": "user", "content": json.dumps(
-                {"result": result, "steps_left": max_steps-i-1}, ensure_ascii=False)[:22000]}
+            steps_left = max_steps - i - 1
+            payload = {"steps_left": steps_left}
+            if steps_left <= 6:
+                payload["warning"] = ("Few steps left: stop probing, ensure player.py is your complete playable "
+                                      "policy (not a temporary probe), verify with practice, and call submit.")
+            payload["result"] = result
+            feedback = {"role": "user", "content": json.dumps(payload, ensure_ascii=False)[:22000]}
             if native:
                 feedback.update(role="tool", tool_call_id=native["id"])
             messages.append(feedback)
         try:
             files = candidate_source(dev, parent_files)
+            if source_id(files) in failed_versions:
+                raise CandidateError("working tree failed practice")
             note = "step limit reached; evaluating the last buildable working tree"
         except (ValueError, CandidateError) as error:
             if last_good_files is None:
