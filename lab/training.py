@@ -42,6 +42,10 @@ write Python or Java helpers, compile and run tests, and play real practice matc
 is your generic source and strategy. No map identity, saved layouts, absolute action coordinates or wave
 scripts tied to a particular map. Keep stored experiment notes generic as well. Temporary per-match locations and planning offsets are allowed. You may
 read only ordinary player observations. The judge uses the stock server at normal speed.
+Evaluation and promotion:
+- The judge runs paired eval_seconds matches against the incumbent on each arena in eval_arenas (plus blind validation on standard). Promotion requires no per-arena win/loss regression and a strictly higher (wins, -losses, mean_progress).
+- progress = 100*enemy_core_damage + 25*enemy_base_damage + units (3..6, log-scaled 1..12) + heavy (5..8, log-scaled 1..6) + binary milestones (factories 1.0, power_gen 1.0, silicon 1.0, drills 0.5, smelters 0.5, graphite 0.5). Raw ore totals (copper/lead/titanium), extra drills/buildings beyond 1, or fewer action errors alone do not raise progress unless they unlock a missing milestone, unit production, or enemy damage.
+- Check incumbent_baseline and recent_experiments first: do not repeat hypotheses that already failed or tied. Target a concrete gap in missing_milestones (or higher unit/damage output) that can strictly raise mean_progress, keep the incumbent's existing milestones working across all training arenas, and verify the new milestone is non-zero in practice before submitting.
 Engineering approach:
 - Keep code modular (split helpers like map scanning, routing, power, economy, production, combat into clean modules imported by player.py).
 - Build incrementally on the incumbent's existing modules in /work (already provided in sources) using edit for targeted changes instead of rewriting working files from scratch.
@@ -337,20 +341,93 @@ def _history_brief(report, *, include_errors=True):
     return out
 
 
-def previous_feedback(detail, allowed, store):
+SCORED_MILESTONES = (
+    "drills", "smelters", "power_gen", "factories", "silicon", "graphite",
+    "units", "heavy", "enemy_base_damage", "enemy_core_damage",
+)
+
+
+def _match_report(match_id, purpose):
+    path = DATA / "matches" / match_id / "result.json"
+    try:
+        game = json.loads(path.read_text())
+    except (OSError, ValueError):
+        return {}
+    if game.get("purpose") == purpose and game.get("arena") in TRAINING:
+        return game
+    return {}
+
+
+def _milestone_value(report, name):
+    if name in ("enemy_base_damage", "enemy_core_damage"):
+        return report.get(name, 0) or 0
+    gains = report.get("gains")
+    return (gains.get(name, 0) or 0) if isinstance(gains, dict) else 0
+
+
+def _incumbent_baseline(rows, parent, exclude_round):
+    """Build a compact, map-agnostic baseline of the current champion from its latest training comparison."""
+    picked = None
+    for row in rows:
+        if row["id"] == exclude_round:
+            continue
+        evaluation = row["detail"].get("training")
+        if not evaluation:
+            continue
+        if row["parent"] == parent:
+            picked = (row["id"], evaluation.get("incumbent") or {}, (evaluation.get("matches") or ([], []))[0])
+            break
+    if picked is None:
+        for row in rows:
+            if row["id"] == exclude_round:
+                continue
+            evaluation = row["detail"].get("training")
+            if evaluation and row["candidate"] == parent and row["status"] == "promoted":
+                picked = (row["id"], evaluation.get("candidate") or {}, (evaluation.get("matches") or ([], []))[1])
+                break
+    if picked is None:
+        return None
+    round_id, side_summary, match_ids = picked
+    by_arena = {}
+    for mid in match_ids:
+        game = _match_report(mid, "comparison")
+        if game:
+            by_arena.setdefault(game["arena"], []).append(game)
+    if not by_arena:
+        return None
+    arenas = {}
+    for arena in sorted(by_arena):
+        games = by_arena[arena]
+        achieved = [m for m in SCORED_MILESTONES if any(_milestone_value(g, m) > 0 for g in games)]
+        missing = [m for m in SCORED_MILESTONES if all(_milestone_value(g, m) <= 0 for g in games)]
+        max_gains = {}
+        for g in games:
+            for k, v in (g.get("gains") or {}).items():
+                if v and v > max_gains.get(k, 0):
+                    max_gains[k] = v
+        arenas[arena] = {
+            "games": len(games),
+            "wins": sum(g.get("outcome") == "win" for g in games),
+            "losses": sum(g.get("outcome") == "loss" for g in games),
+            "mean_progress": round(sum(g.get("progress", 0) for g in games) / len(games), 3),
+            "achieved_milestones": achieved,
+            "missing_milestones": missing,
+            "max_gains": max_gains,
+        }
+    return {
+        "from_round": round_id,
+        "mean_progress": side_summary.get("mean_progress"),
+        "wins": side_summary.get("wins", 0),
+        "losses": side_summary.get("losses", 0),
+        "arenas": arenas,
+    }
+
+
+def previous_feedback(detail, allowed, store, *, include_incumbent=True, include_practice_when_evaluated=True):
     """Only training games contribute per-game diagnostics to the next developer."""
     limits = {"hypothesis": 320, "change": 420, "expected": 240, "reason": 240, "submission": 160}
     info = {k: (detail[k][:limits[k]] if isinstance(detail[k], str) else detail[k])
             for k in limits if k in detail}
-    def report(match_id, purpose):
-        path = DATA / "matches" / match_id / "result.json"
-        try:
-            game = json.loads(path.read_text())
-        except (OSError, ValueError):
-            return {}
-        if game.get("purpose") == purpose and game.get("arena") in TRAINING:
-            return game
-        return {}
     evaluation = detail.get("training")
     if evaluation:
         info["training"] = {name: evaluation[name] for name in ("incumbent", "candidate")}
@@ -358,17 +435,18 @@ def previous_feedback(detail, allowed, store):
         seen_pairs = set()
         old_ids, new_ids = evaluation.get("matches", ([], []))
         for old_id, new_id in zip(old_ids, new_ids):
-            old, new = report(old_id, "comparison"), report(new_id, "comparison")
+            old, new = _match_report(old_id, "comparison"), _match_report(new_id, "comparison")
             if old and new:
                 sig = (new["arena"], old.get("outcome"), old.get("progress"), new.get("outcome"), new.get("progress"))
                 if sig in seen_pairs:
                     continue
                 seen_pairs.add(sig)
-                games.append({
-                    "arena": new["arena"],
-                    "incumbent": _history_brief(old, include_errors=False),
-                    "candidate": _history_brief(new, include_errors=True),
-                })
+                pair = {"arena": new["arena"], "candidate": _history_brief(new, include_errors=True)}
+                if include_incumbent:
+                    pair["incumbent"] = _history_brief(old, include_errors=False)
+                else:
+                    pair["incumbent_progress"] = old.get("progress")
+                games.append(pair)
         info["training"]["pairs"] = games
     validation = detail.get("validation")
     if validation:
@@ -376,12 +454,15 @@ def previous_feedback(detail, allowed, store):
         info["validation_summary"] = {name: validation[name] for name in ("incumbent", "candidate") if name in validation}
     trials = []
     for match_id in detail.get("practices", [])[-2:]:
-        game = report(match_id, "practice")
+        game = _match_report(match_id, "practice")
         if game:
-            trials.append({"arena": game["arena"], **_history_brief(game)})
             if game.get("version") and store.has_version(game["version"]):
                 allowed.add(game["version"])
-                trials[-1]["version"] = game["version"]
+            if include_practice_when_evaluated or not evaluation:
+                trial = {"arena": game["arena"], **_history_brief(game)}
+                if game.get("version") and store.has_version(game["version"]):
+                    trial["version"] = game["version"]
+                trials.append(trial)
     if trials:
         info["recent_practice"] = trials
     return info
@@ -500,29 +581,42 @@ def _trailing_streak(items, target):
 
 def develop(store, model, number, profile, parent, context, max_steps):
     parent_files = store.files(parent)
+    recent_rows = store.history(profile, 20)
+    baseline = _incumbent_baseline(recent_rows, parent, number)
     history = []
     allowed_versions = {parent}
-    for row in store.history(profile, 12):
+    for row in recent_rows:
         if row["id"] == number:
             continue
-        if row["status"] == "interrupted" and not row["candidate"]:
+        if not row["candidate"] and row["status"] in ("interrupted", "rejected"):
             continue
-        entry = {k: row[k] for k in ("candidate", "status")} | previous_feedback(row["detail"], allowed_versions, store)
+        compact_inc = baseline is not None and row["parent"] == parent
+        fb = previous_feedback(
+            row["detail"], allowed_versions, store,
+            include_incumbent=not compact_inc,
+            include_practice_when_evaluated=False,
+        )
+        entry = {"round": row["id"], "candidate": row["candidate"], "status": row["status"]} | fb
         if row["candidate"]:
             allowed_versions.add(row["candidate"])
             if store.has_version(row["candidate"]):
                 entry["files"] = sorted(store.files(row["candidate"]).keys())
         history.append(entry)
-        if len(history) >= 5:
+        if len(history) >= 6:
             break
     manifest, inline_sources = initial_workspace_summary(parent_files)
+    eval_arenas, eval_seconds, _ = PROFILES.get(profile, (TRAINING, 480, 2))
+    init_payload = {
+        "champion": parent, "files": manifest, "sources": inline_sources,
+        "eval_arenas": list(eval_arenas), "eval_seconds": eval_seconds,
+        "recent_experiments": history, "practice_reference": context,
+        "steps_available": max_steps,
+    }
+    if baseline is not None:
+        init_payload["incumbent_baseline"] = baseline
     messages = [
         {"role": "system", "content": SYSTEM + "\n" + PROTOCOL},
-        {"role": "user", "content": json.dumps({
-            "champion": parent, "files": manifest, "sources": inline_sources,
-            "recent_experiments": history, "practice_reference": context,
-            "steps_available": max_steps,
-        }, ensure_ascii=False)},
+        {"role": "user", "content": json.dumps(init_payload, ensure_ascii=False)},
     ]
     practices = []
     practiced_pairs = {}

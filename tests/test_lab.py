@@ -17,8 +17,9 @@ from lab.model import Model
 from lab.sandbox import IMPORT_CHECK, check_sources, source_id, source_path
 from lab.state import Store
 from lab.training import (
-    EDIT_SCRIPT, WRITE_SCRIPT, _detect_repeat_cycle, _has_meaningful_change, _shell_template, check_general,
-    compact_history, compare, comparison, develop, parse_call, practice, previous_feedback, round_once, workspace_call,
+    EDIT_SCRIPT, SYSTEM, WRITE_SCRIPT, _detect_repeat_cycle, _has_meaningful_change, _incumbent_baseline,
+    _shell_template, check_general, compact_history, compare, comparison, develop, parse_call, practice,
+    previous_feedback, round_once, workspace_call,
 )
 
 
@@ -865,6 +866,131 @@ class DeveloperTests(unittest.TestCase):
                     m.completion([{"role": "user", "content": "hi"}])
             self.assertEqual(str(ctx.exception), "model connection failed (URLError: ConnectionRefusedError)")
             self.assertEqual(sleep_mock2.call_count, 9)
+
+    def test_incumbent_baseline_compact_history_and_candidate_less_rejection_filter(self):
+        self.assertIn("progress =", SYSTEM)
+        self.assertIn("missing_milestones", SYSTEM)
+        with tempfile.TemporaryDirectory() as temp, patch("lab.state.DATA", Path(temp)), patch("lab.training.DATA", Path(temp)):
+            store = Store()
+            self.addCleanup(store.db.close)
+            matches_dir = Path(temp) / "matches"
+
+            def write_match(mid, arena, purpose, prog, gains, ver=None, core_dmg=0.0, base_dmg=0.0):
+                d = matches_dir / mid
+                d.mkdir(parents=True, exist_ok=True)
+                rec = {
+                    "arena": arena, "purpose": purpose, "outcome": "timeout", "progress": prog,
+                    "enemy_core_damage": core_dmg, "enemy_base_damage": base_dmg, "wave": 1, "duration": 480.0,
+                    "gains": gains, "requests": {"self": 100}, "action_errors": [],
+                }
+                if ver:
+                    rec["version"] = ver
+                (d / "result.json").write_text(json.dumps(rec))
+
+            # Round 1: promoted new champion (tests promoted-candidate fallback for _incumbent_baseline).
+            r1, seed = store.begin("standard")
+            champ = store.version({"build.sh": "true\n", "player.py": "# champ\n"})
+            store.stage(r1, champ, {})
+            inc_a = {"drills": 8, "smelters": 1, "factories": 1, "power_gen": 30, "silicon": 120, "graphite": 0, "units": 0, "heavy": 0, "copper": 400}
+            inc_b = {"drills": 4, "smelters": 1, "factories": 1, "power_gen": 90, "silicon": 0, "graphite": 0, "units": 0, "heavy": 0}
+            write_match("r1-oldA", "A", "comparison", 1.0, {"drills": 1})
+            write_match("r1-newA", "A", "comparison", 4.0, inc_a)
+            write_match("r1-oldB", "B", "comparison", 1.0, {"drills": 1})
+            write_match("r1-newB", "B", "comparison", 3.0, inc_b)
+            write_match("r1-valV", "V", "validation", 9.0, {"units": 5})
+            store.finish(r1, "promoted", {
+                "hypothesis": "promoted baseline",
+                "training": {
+                    "incumbent": {"games": 2, "wins": 0, "losses": 0, "mean_progress": 1.0},
+                    "candidate": {"games": 2, "wins": 0, "losses": 0, "mean_progress": 3.5},
+                    "matches": (["r1-oldA", "r1-oldB"], ["r1-newA", "r1-newB", "r1-valV"]),
+                },
+            })
+
+            # Immediately after promotion, baseline falls back to the promoted candidate side and excludes arena V.
+            promoted_baseline = _incumbent_baseline(store.history("standard", 20), champ, exclude_round=999)
+            self.assertEqual(promoted_baseline["from_round"], r1)
+            self.assertEqual(promoted_baseline["mean_progress"], 3.5)
+            self.assertEqual(sorted(promoted_baseline["arenas"].keys()), ["A", "B"])
+            self.assertIn("silicon", promoted_baseline["arenas"]["A"]["achieved_milestones"])
+            self.assertIn("silicon", promoted_baseline["arenas"]["B"]["missing_milestones"])
+            self.assertIn("units", promoted_baseline["arenas"]["A"]["missing_milestones"])
+
+            # Round 2: rejected candidate with practice version + comparison on current champion.
+            r2, _ = store.begin("standard")
+            cand2 = store.version({"build.sh": "true\n", "player.py": "# cand2\n"})
+            prac2 = store.version({"build.sh": "true\n", "player.py": "# prac2\n"})
+            write_match("r2-oldA", "A", "comparison", 4.0, inc_a)
+            write_match("r2-newA", "A", "comparison", 4.0, inc_a)
+            write_match("r2-oldB", "B", "comparison", 3.0, inc_b)
+            write_match("r2-newB", "B", "comparison", 2.5, {"drills": 4, "factories": 1, "power_gen": 30})
+            write_match("r2-p1", "A", "practice", 3.0, inc_a, ver=prac2)
+            store.stage(r2, cand2, {})
+            store.finish(r2, "rejected", {
+                "hypothesis": "tried tweak",
+                "training": {
+                    "incumbent": {"games": 2, "wins": 0, "losses": 0, "mean_progress": 3.5},
+                    "candidate": {"games": 2, "wins": 0, "losses": 0, "mean_progress": 3.25},
+                    "matches": (["r2-oldA", "r2-oldB"], ["r2-newA", "r2-newB"]),
+                },
+                "practices": ["r2-p1"],
+            })
+
+            # Round 3: candidate-less rejected abort (must be filtered out of recent_experiments).
+            r3, _ = store.begin("standard")
+            store.finish(r3, "rejected", {"reason": "development aborted: stuck loop"})
+
+            r4, parent = store.begin("standard")
+            self.assertEqual(parent, champ)
+            state = {"files": dict(store.files(parent))}
+            seen_messages = []
+
+            class FakeWorker:
+                def __init__(self, files, **kw):
+                    pass
+                def __enter__(self):
+                    return self
+                def __exit__(self, *exc):
+                    pass
+                def snapshot(self):
+                    return dict(state["files"])
+                def build(self):
+                    pass
+
+            calls = iter([
+                # Verify practice version from evaluated round r2 is still readable via read_version.
+                {"tool_calls": [{"id": "rv1", "function": {"name": "read_version", "arguments": json.dumps({"version": prac2, "path": "player.py"})}}]},
+                {"tool_calls": [{"id": "w1", "function": {"name": "write", "arguments": json.dumps({"path": "player.py", "content": "# r4\n"})}}]},
+                {"tool_calls": [{"id": "s1", "function": {"name": "submit", "arguments": json.dumps({"hypothesis": "h", "change": "c", "expected": "e"})}}]},
+            ])
+
+            class FakeModel:
+                def completion(self, messages, tools=None):
+                    seen_messages.append([dict(m) for m in messages])
+                    return next(calls)
+
+            def fake_ws(dev, call):
+                state["files"][call["path"]] = call["content"]
+                return "saved " + call["path"]
+
+            with patch("lab.training.Worker", FakeWorker), patch("lab.training.workspace_call", fake_ws), \
+                 redirect_stdout(io.StringIO()):
+                files, _ = develop(store, FakeModel(), r4, "standard", parent, "ctx", max_steps=6)
+
+            self.assertEqual(files["player.py"], "# r4\n")
+            init_payload = json.loads(seen_messages[0][1]["content"])
+            self.assertEqual(init_payload["eval_arenas"], ["A", "B"])
+            self.assertEqual(init_payload["eval_seconds"], 480)
+            self.assertEqual(init_payload["incumbent_baseline"]["from_round"], r2)
+            # r3 (candidate-less abort) filtered; r2 and r1 present with round ids.
+            self.assertEqual([e["round"] for e in init_payload["recent_experiments"]], [r2, r1])
+            r2_entry = init_payload["recent_experiments"][0]
+            self.assertNotIn("recent_practice", r2_entry)
+            self.assertIn("incumbent_progress", r2_entry["training"]["pairs"][0])
+            self.assertNotIn("incumbent", r2_entry["training"]["pairs"][0])
+            # read_version for prac2 succeeded.
+            rv_fb = json.loads(seen_messages[1][-1]["content"])
+            self.assertEqual(rv_fb["result"], "# prac2\n")
 
 
 class ArenaStartupTests(unittest.TestCase):
