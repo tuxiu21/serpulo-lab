@@ -39,6 +39,52 @@ def bounded_record(request, reply, timestamp, limit=9000):
         prefix_len = max(1000, limit - 1000)
         line = json_line({"t": entry["t"], "op": op, "request": req_summary, "truncated": True, "prefix": line[:prefix_len]})
     return line
+
+
+OBS_INTERVAL = {"self": 2.0}
+OBS_MAX_RECENT = {"area": 3, "packets": 2, "world": 2, "self": 16, "building": 16}
+
+
+class ObservationBuffer:
+    """Per-op bounded observation log so frequent `self` polls cannot evict `area`/`building`/`units` reads."""
+    def __init__(self):
+        self._seq = 0
+        self._first = {}
+        self._recent = {}
+        self._last_seen = {}
+
+    @staticmethod
+    def _throttle_key(q):
+        op = q["op"]
+        if op in ("building", "sense", "canBuild"):
+            return (op, q.get("x"), q.get("y"), q.get("id"))
+        if op == "block":
+            return (op, q.get("name"))
+        return op
+
+    def record(self, q, reply, now, elapsed, limit=96_000):
+        op = q["op"]
+        key = self._throttle_key(q)
+        interval = OBS_INTERVAL.get(op, 0.5)
+        if now - self._last_seen.get(key, -1e9) < interval:
+            return False
+        self._last_seen[key] = now
+        self._seq += 1
+        item = (self._seq, bounded_record(q, reply, elapsed, limit=limit))
+        self._first.setdefault(op, item)
+        bucket = self._recent.get(op)
+        if bucket is None:
+            bucket = deque(maxlen=OBS_MAX_RECENT.get(op, 8))
+            self._recent[op] = bucket
+        bucket.append(item)
+        return True
+
+    def lines(self):
+        merged = dict(self._first.values())
+        for bucket in self._recent.values():
+            for seq, line in bucket:
+                merged[seq] = line
+        return [merged[seq] for seq in sorted(merged)]
 # Read-only server instrumentation. The candidate never receives this console or its responses.
 SAMPLE = """
 (function(){
@@ -331,11 +377,10 @@ def play(files, alias, seconds, purpose, model=None, abort=None):
     broker = None
     arena = None
     samples = []
-    observations = deque(maxlen=40)
+    observations = ObservationBuffer()
     recent_actions = deque(maxlen=60)
     trace_size = 0
     overflow_actions = 0
-    last_observed = {}
     def publish(phase):
         record = {**metadata, "phase": phase, "updated": datetime.now(timezone.utc).isoformat(timespec="seconds"),
                   "latest_op": broker.latest_op if broker else None, "latest_action": broker.latest_action if broker else None,
@@ -408,9 +453,8 @@ def play(files, alias, seconds, purpose, model=None, abort=None):
                     else:
                         overflow_actions += 1
                         recent_actions.append(line)
-                if op in READS and now - last_observed.get(op, -10) >= .5:
-                    observations.append(bounded_record(q, reply, now-start, limit=96_000))
-                    last_observed[op] = now
+                if op in READS:
+                    observations.record(q, reply, now, now - start, limit=96_000)
             if not (broker.calls.keys() & (READS | ACTIONS)):
                 raise CandidateError("player made no game observations or actions")
             report = {**metadata, **summarize(samples, outcome), "duration": samples[-1]["t"],
@@ -432,7 +476,7 @@ def play(files, alias, seconds, purpose, model=None, abort=None):
             with (directory / "trace.jsonl").open("a") as trace:
                 trace.write(json_line({"omitted_actions": overflow_actions - len(recent_actions)}) + "\n")
                 trace.writelines(recent_actions)
-        (directory / "observations.jsonl").write_text("".join(line + "\n" for line in observations))
+        (directory / "observations.jsonl").write_text("".join(line + "\n" for line in observations.lines()))
         (directory / "samples.json").write_text(json.dumps(samples, separators=(",", ":")))
     (directory / "result.json").write_text(json.dumps(report, indent=2))
     return report

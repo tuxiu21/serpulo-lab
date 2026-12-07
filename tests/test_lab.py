@@ -11,15 +11,15 @@ from contextlib import redirect_stdout
 from pathlib import Path
 from unittest.mock import Mock, patch
 
-from lab.arena import Arena, CandidateMatchError, bounded_record, play, prune_matches, summarize
-from lab.common import CandidateError, LabError
+from lab.arena import Arena, CandidateMatchError, ObservationBuffer, bounded_record, play, prune_matches, summarize
+from lab.common import CandidateError, LabError, MAPS
 from lab.model import Model
 from lab.sandbox import IMPORT_CHECK, check_sources, source_id, source_path
 from lab.state import Store
 from lab.training import (
     EDIT_SCRIPT, SYSTEM, WRITE_SCRIPT, _detect_repeat_cycle, _has_meaningful_change, _incumbent_baseline,
-    _shell_template, check_general, compact_history, compare, comparison, develop, parse_call, practice,
-    previous_feedback, round_once, workspace_call,
+    _shell_template, check_general, compact_history, compare, comparison, develop, lookup_game_spec, parse_call,
+    practice, previous_feedback, round_once, workspace_call,
 )
 
 
@@ -991,6 +991,182 @@ class DeveloperTests(unittest.TestCase):
             # read_version for prac2 succeeded.
             rv_fb = json.loads(seen_messages[1][-1]["content"])
             self.assertEqual(rv_fb["result"], "# prac2\n")
+
+    def test_game_spec_tool_and_practice_baseline_delta_warnings(self):
+        # 1. Static vanilla catalog purity and query modes.
+        cat = lookup_game_spec("catalog")
+        self.assertIn("ground-factory", cat["blocks"])
+        self.assertIn("silicon", cat["items"])
+        self.assertIn("dagger", cat["units"])
+        self.assertIn("units", cat["categories"])
+        # Ensure zero map names leak into the static vanilla database.
+        raw_cat = json.dumps(cat).lower()
+        for asset, title in MAPS.values():
+            self.assertNotIn(asset.lower(), raw_cat)
+            self.assertNotIn(title.lower(), raw_cat)
+
+        units_cat = lookup_game_spec("category:units")
+        self.assertIn("ground-factory", units_cat["blocks"])
+        self.assertLess(len(json.dumps(units_cat)), 20000)
+
+        multi = lookup_game_spec("ground-factory, silicon-smelter, power-node, core-foundation, bogus-block")
+        self.assertEqual(sorted(multi["blocks"].keys()), ["core-foundation", "ground-factory", "power-node", "silicon-smelter"])
+        self.assertEqual(multi["unknown"], ["bogus-block"])
+        self.assertEqual(multi["blocks"]["ground-factory"]["consumePower"], 72)
+        self.assertEqual(multi["blocks"]["silicon-smelter"]["consumeItems"], {"coal": 1, "sand": 2})
+
+        with self.assertRaises(ValueError):
+            lookup_game_spec("category:nosuchcat")
+        with self.assertRaises(ValueError):
+            lookup_game_spec("definitely-not-a-block")
+
+        # 2. End-to-end develop(): game_spec tool, exit=0 probe hint, baseline_delta, regression & zero-new-milestone warnings.
+        with tempfile.TemporaryDirectory() as temp, patch("lab.state.DATA", Path(temp)), patch("lab.training.DATA", Path(temp)):
+            store = Store()
+            self.addCleanup(store.db.close)
+            matches_dir = Path(temp) / "matches"
+
+            def write_match(mid, arena, prog, gains):
+                d = matches_dir / mid
+                d.mkdir(parents=True, exist_ok=True)
+                (d / "result.json").write_text(json.dumps({
+                    "arena": arena, "purpose": "comparison", "outcome": "timeout", "progress": prog,
+                    "enemy_core_damage": 0.0, "enemy_base_damage": 0.0, "wave": 1, "duration": 480.0,
+                    "gains": gains, "requests": {"self": 100}, "action_errors": [],
+                }))
+
+            r1, parent = store.begin("standard")
+            cand1 = store.version({"build.sh": "true\n", "player.py": "# prev\n"})
+            inc_a = {"drills": 8, "smelters": 1, "factories": 1, "power_gen": 29, "silicon": 120, "graphite": 0, "units": 0, "heavy": 0}
+            inc_b = {"drills": 4, "smelters": 1, "factories": 1, "power_gen": 80, "silicon": 0, "graphite": 0, "units": 0, "heavy": 0}
+            write_match("m-oldA", "A", 4.0, inc_a)
+            write_match("m-newA", "A", 4.0, inc_a)
+            write_match("m-oldB", "B", 3.0, inc_b)
+            write_match("m-newB", "B", 3.0, inc_b)
+            store.stage(r1, cand1, {})
+            store.finish(r1, "rejected", {
+                "hypothesis": "prev",
+                "training": {
+                    "incumbent": {"games": 2, "wins": 0, "losses": 0, "mean_progress": 3.5},
+                    "candidate": {"games": 2, "wins": 0, "losses": 0, "mean_progress": 3.5},
+                    "matches": (["m-oldA", "m-oldB"], ["m-newA", "m-newB"]),
+                },
+            })
+
+            r2, _ = store.begin("standard")
+            state = {"files": dict(store.files(parent))}
+            seen_messages = []
+
+            class FakeWorker:
+                def __init__(self, files, **kw):
+                    pass
+                def __enter__(self):
+                    return self
+                def __exit__(self, *exc):
+                    pass
+                def snapshot(self):
+                    return dict(state["files"])
+                def build(self):
+                    pass
+
+            def tc(cid, name, args):
+                return {"tool_calls": [{"id": cid, "function": {"name": name, "arguments": json.dumps(args)}}]}
+
+            calls = iter([
+                tc("c1", "game_spec", {"query": "ground-factory,power-node"}),
+                tc("c2", "write", {"path": "player.py", "content": "# probe\n"}),
+                tc("c3", "practice", {"arena": "A", "seconds": 10}),
+                tc("c4", "write", {"path": "player.py", "content": "# mod1\n"}),
+                tc("c5", "practice", {"arena": "A", "seconds": 150}),
+                tc("c6", "write", {"path": "player.py", "content": "# mod2\n"}),
+                tc("c7", "practice", {"arena": "B", "seconds": 200}),
+                tc("c8", "write", {"path": "player.py", "content": "# mod3\n"}),
+                tc("c9", "practice", {"arena": "B", "seconds": 200}),
+                tc("c10", "submit", {"hypothesis": "h", "change": "c", "expected": "e"}),
+            ])
+
+            practice_replies = iter([
+                {"report": {"error": "player protocol failed: process closed stdout, exit=0"}},
+                {"report": {"outcome": "timeout", "progress": 3.0, "gains": {"drills": 6, "smelters": 1, "power_gen": 29, "silicon": 1}, "requests": {"self": 10, "build": 5}}},
+                {"report": {"outcome": "timeout", "progress": 2.5, "gains": {"drills": 4, "smelters": 0, "factories": 1, "power_gen": 90}, "requests": {"self": 10, "build": 5}}},
+                {"report": {"outcome": "timeout", "progress": 4.0, "gains": {"drills": 4, "smelters": 1, "factories": 1, "power_gen": 90, "silicon": 50}, "requests": {"self": 10, "build": 5}}},
+            ])
+
+            class FakeModel:
+                def completion(self, messages, tools=None):
+                    seen_messages.append([dict(m) for m in messages])
+                    return next(calls)
+
+            def fake_ws(dev, call):
+                state["files"][call["path"]] = call["content"]
+                return "saved " + call["path"]
+
+            def fake_practice(dev, model, arena, duration, practices, st):
+                ver = st.version(dev.snapshot())
+                practices.append("p-" + ver[:6])
+                return {"version": ver, **next(practice_replies)}
+
+            with patch("lab.training.Worker", FakeWorker), patch("lab.training.workspace_call", fake_ws), \
+                 patch("lab.training.practice", fake_practice), redirect_stdout(io.StringIO()):
+                files, _ = develop(store, FakeModel(), r2, "standard", parent, "ctx", max_steps=20)
+
+            self.assertEqual(files["player.py"], "# mod3\n")
+            fb_spec = json.loads(seen_messages[1][-1]["content"])
+            self.assertIn("ground-factory", fb_spec["result"]["blocks"])
+            fb_exit0 = json.loads(seen_messages[3][-1]["content"])
+            self.assertIn("use game_spec", fb_exit0.get("warning", ""))
+            # c5 (1st modified 150s practice on A): baseline_delta present, no zero-gain warning yet (only 1st).
+            fb_p1 = json.loads(seen_messages[5][-1]["content"])
+            self.assertEqual(fb_p1["result"]["baseline_delta"]["new_milestones"], [])
+            self.assertEqual(fb_p1["result"]["baseline_delta"]["incumbent_not_seen"], ["factories"])
+            self.assertNotIn("warning", fb_p1)
+            # c7 (2nd modified practice, 200s on B with smelters=0): BOTH regression warning and 2x zero-new-milestone warning!
+            fb_p2 = json.loads(seen_messages[7][-1]["content"])
+            self.assertEqual(fb_p2["result"]["baseline_delta"]["incumbent_not_seen"], ["smelters"])
+            self.assertIn("did not achieve incumbent milestone(s) ['smelters']", fb_p2.get("warning", ""))
+            self.assertIn("2 modified practices unlocked 0 new milestones", fb_p2.get("warning", ""))
+            # c9 (unlocked silicon on B): clean, no regression or zero-new-milestone warning!
+            fb_p3 = json.loads(seen_messages[9][-1]["content"])
+            self.assertEqual(fb_p3["result"]["baseline_delta"]["new_milestones"], ["silicon"])
+            self.assertEqual(fb_p3["result"]["baseline_delta"]["incumbent_not_seen"], [])
+            self.assertNotIn("warning", fb_p3)
+
+
+class ObservationBufferTests(unittest.TestCase):
+    def test_per_op_retention_prevents_self_spam_evicting_building_and_area(self):
+        buf = ObservationBuffer()
+        # t=0: initial self, initial area, and two distinct building() inspections in the same tick.
+        self.assertTrue(buf.record({"op": "self"}, {"t": 0}, now=0.0, elapsed=0.0))
+        self.assertTrue(buf.record({"op": "area", "x": 10, "y": 10, "radius": 12}, {"tiles": [0]}, now=0.1, elapsed=0.1))
+        self.assertTrue(buf.record({"op": "building", "x": 66, "y": 25}, {"block": "silicon-smelter"}, now=0.2, elapsed=0.2))
+        self.assertTrue(buf.record({"op": "building", "x": 71, "y": 23}, {"block": "ground-factory"}, now=0.23, elapsed=0.23))
+        # Same building within 0.5s is throttled.
+        self.assertFalse(buf.record({"op": "building", "x": 71, "y": 23}, {"block": "ground-factory"}, now=0.3, elapsed=0.3))
+        # Heavy self polling (every 0.5s for 120s) + periodic area scans (every 8s).
+        for step in range(1, 241):
+            t = step * 0.5
+            buf.record({"op": "self"}, {"step": step}, now=t, elapsed=t)
+            if step % 16 == 0:
+                buf.record({"op": "area", "x": 10, "y": 10, "radius": 12}, {"scan": step}, now=t, elapsed=t)
+
+        entries = [json.loads(line) for line in buf.lines()]
+        # Chronological order preserved.
+        times = [e["t"] for e in entries]
+        self.assertEqual(times, sorted(times))
+        # Both t=0.2 / t=0.23 building inspections survived 120s of self polling!
+        blds = [e for e in entries if e["request"]["op"] == "building"]
+        self.assertEqual([(e["request"]["x"], e["request"]["y"]) for e in blds], [(66, 25), (71, 23)])
+        # Area keeps initial (t=0.1) + last 3 scans = 4 total.
+        areas = [e for e in entries if e["request"]["op"] == "area"]
+        self.assertEqual(len(areas), 4)
+        self.assertEqual(areas[0]["t"], 0.1)
+        self.assertEqual(areas[-1]["t"], 120.0)
+        # Self keeps initial (t=0.0) + last 16 (sampled at 2.0s cadence) = 17 total.
+        selfs = [e for e in entries if e["request"]["op"] == "self"]
+        self.assertEqual(len(selfs), 17)
+        self.assertEqual(selfs[0]["t"], 0.0)
+        self.assertEqual(selfs[-1]["t"], 120.0)
+        self.assertAlmostEqual(selfs[-1]["t"] - selfs[-2]["t"], 2.0)
 
 
 class ArenaStartupTests(unittest.TestCase):

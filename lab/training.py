@@ -1,7 +1,9 @@
 import concurrent.futures
+import functools
 import json
 import re
 import threading
+from pathlib import Path
 
 from .arena import CandidateMatchError, play, prune_matches
 from .common import ACTIONS, DATA, MAPS, TRAINING, CandidateError, LabError
@@ -51,8 +53,8 @@ Engineering approach:
 - Build incrementally on the incumbent's existing modules in /work (already provided in sources) using edit for targeted changes instead of rewriting working files from scratch.
 - Choose one concrete, testable bottleneck per round based on recent reports and practice diagnostics (e.g. working conveyors into core, power grid generation & node links, feeding smelters & unit factories, configuring unit production, commanding squads to destroy enemy defenses & cores, scaling up tech tiers).
 - Always test edits with practice before submitting, inspect stderr_tail / failed_actions / gains, fix bugs, and reserve steps to run sh build.sh and call submit cleanly.
-- Keep exploration brief (at most 1-2 quick probes if needed, then restore/build the real policy in player.py); never leave a throwaway probe as player.py when steps run low. Prior candidates' file lists appear in recent_experiments and can be inspected with read_version; reusable generic notes/helpers (no map data) may be kept in /work.
-- Practice snapshots /work (not /tmp), builds and runs player.py in a separate container, and copies logs into /tmp/last-player.log (last 48 KB; print short one-line records to stderr), /tmp/last-actions.jsonl, and /tmp/last-observations.jsonl (sampled 0.5s/op, entries >96 KB truncated to {t,op,request,truncated,prefix}). Keep one-off diagnostic files in /tmp.
+- Keep exploration brief (use game_spec for static vanilla catalog/block specs instead of overwriting player.py with throwaway probes; never leave a probe as player.py when steps run low). Prior candidates' file lists appear in recent_experiments and can be inspected with read_version; reusable generic notes/helpers (no map data) may be kept in /work.
+- Practice snapshots /work (not /tmp), builds and runs player.py in a separate container, and copies logs into /tmp/last-player.log (last 48 KB; print short one-line records to stderr), /tmp/last-actions.jsonl, and /tmp/last-observations.jsonl (keeps first + recent entries per op so self polls do not evict area/building/units; entries >96 KB truncated to {t,op,request,truncated,prefix}). Keep one-off diagnostic files in /tmp.
 Use the supplied native function tools one at a time. If this provider exposes text only,
 send one tool call per turn. To write source code, put WRITE and its path on the
 first line, then the complete literal file on subsequent lines. No JSON escaping or code fences
@@ -63,7 +65,8 @@ Other tools accept one JSON object. Examples:
 {"tool":"write","path":"tools/routing.py","content":"complete UTF-8 file"}
 {"tool":"delete","path":"obsolete.py"}
 {"tool":"shell","command":"ls -l; sh build.sh"} (inside your disposable working container)
-{"tool":"practice","arena":"A or B","seconds":45} (real match; returns report + stderr_tail + /tmp logs)
+{"tool":"game_spec","query":"catalog | category:units | ground-factory,silicon-smelter,power-node"} (instant static vanilla v160.8 block/item/unit specs; no container)
+{"tool":"practice","arena":"A or B","seconds":45} (real match; returns report + baseline_delta + stderr_tail + /tmp logs)
 {"tool":"read_version","version":"a prior candidate id","path":"player.py"}
 {"tool":"submit","hypothesis":"problem and cause","change":"how this implementation addresses it",
  "expected":"what should improve, measurably"}
@@ -88,6 +91,8 @@ DEV_TOOLS = [
     function("write", "Create or replace an entire UTF-8 source file", path="string", content="string"),
     function("delete", "Remove a workspace file", path="string"),
     function("shell", "Run a development command in the disposable container", command="string"),
+    function("game_spec", "Read static vanilla Mindustry v160.8 catalog or block specs without running a container (query: 'catalog', 'category:<name>', or comma-separated block names)",
+             query="string"),
     function("practice", "Test the current source in a real training match (A or B)", arena="string", seconds="integer"),
     function("read_version", "Read reusable code from a recent candidate", version="string", path="string"),
     function("submit", "Freeze the updated source for the independent judge",
@@ -96,6 +101,49 @@ DEV_TOOLS = [
 
 
 WORKSPACE_TOOLS = {"read", "edit", "write", "delete", "shell"}
+
+VANILLA_CATALOG_PATH = Path(__file__).with_name("vanilla_catalog.json")
+
+
+@functools.lru_cache(maxsize=1)
+def _vanilla_catalog():
+    return json.loads(VANILLA_CATALOG_PATH.read_text(encoding="utf-8"))
+
+
+def lookup_game_spec(query="catalog"):
+    """Return static vanilla Mindustry v160.8 catalog or block definitions (map-agnostic, zero container cost)."""
+    data = _vanilla_catalog()
+    q = str(query or "catalog").strip()
+    low = q.lower()
+    blocks = data["blocks"]
+    categories = sorted({b["category"] for b in blocks.values()})
+    if low in ("", "catalog", "all"):
+        return {"note": data["note"], **data["catalog"], "categories": categories}
+    if low.startswith("category:"):
+        cat = q.split(":", 1)[1].strip().lower()
+        matched = {k: v for k, v in blocks.items() if v["category"].lower() == cat}
+        if not matched:
+            raise ValueError(f"unknown category {cat!r}; choose from {', '.join(categories)}")
+        return {"note": data["note"], "category": cat, "blocks": matched}
+    names = [n.strip() for n in re.split(r"[\s,]+", q) if n.strip()]
+    if len(names) > 24:
+        raise ValueError("request at most 24 block names per game_spec call (or use category:<name>)")
+    found = {}
+    unknown = []
+    for name in names:
+        spec = blocks.get(name)
+        if spec is not None:
+            found[name] = spec
+        else:
+            unknown.append(name)
+    if not found:
+        raise ValueError(
+            f"unknown block(s): {', '.join(unknown)}; call game_spec(query='catalog') to list valid names"
+        )
+    out = {"note": data["note"], "blocks": found}
+    if unknown:
+        out["unknown"] = unknown
+    return out
 
 COMPACT_MARKERS = (
     "[older write (",
@@ -624,6 +672,7 @@ def develop(store, model, number, profile, parent, context, max_steps):
     zero_action_versions = set()
     failed_practice_streak = 0
     total_failed_practices = 0
+    no_new_milestone_practices = 0
     blocked_repeat_streak = 0
     stuck_abort = False
     last_good_files = None
@@ -649,6 +698,7 @@ def develop(store, model, number, profile, parent, context, max_steps):
             shell_template_streak = 0
             practice_failed = False
             step_blocked = False
+            practice_warnings = []
             try:
                 call = model_call(assistant, native)
                 tool = call["tool"]
@@ -679,6 +729,8 @@ def develop(store, model, number, profile, parent, context, max_steps):
                     )
                 if tool in WORKSPACE_TOOLS:
                     result = workspace_call(dev, call)
+                elif tool == "game_spec":
+                    result = lookup_game_spec(call.get("query", "catalog"))
                 elif tool == "read_version":
                     if call["version"] not in allowed_versions:
                         raise ValueError("choose a recent candidate or incumbent")
@@ -719,6 +771,41 @@ def develop(store, model, number, profile, parent, context, max_steps):
                             snap = store.files(result["version"])
                             if _has_meaningful_change(snap, parent_files):
                                 last_good_files = snap
+                            arena_base = (baseline.get("arenas") or {}).get(call["arena"]) if baseline else None
+                            if arena_base:
+                                inc_achieved = arena_base["achieved_milestones"]
+                                inc_missing = arena_base["missing_milestones"]
+                                unlocked = [m for m in inc_missing if _milestone_value(report, m) > 0]
+                                not_yet_hit = [m for m in inc_achieved if _milestone_value(report, m) <= 0]
+                                still_missing = [m for m in inc_missing if m not in unlocked]
+                                result["baseline_delta"] = {
+                                    "arena": call["arena"],
+                                    "incumbent_mean_progress": arena_base["mean_progress"],
+                                    "practice_progress": report.get("progress"),
+                                    "new_milestones": unlocked,
+                                    "incumbent_not_seen": not_yet_hit,
+                                    "still_missing": still_missing,
+                                }
+                                if result["version"] != parent:
+                                    if not_yet_hit and duration >= 180:
+                                        practice_warnings.append(
+                                            f"Practice on arena {call['arena']} ({duration}s) did not achieve incumbent "
+                                            f"milestone(s) {not_yet_hit} (progress {report.get('progress')} vs incumbent "
+                                            f"{arena_base['mean_progress']}); verify this is not a regression before submitting."
+                                        )
+                                    if duration >= 120:
+                                        if unlocked:
+                                            no_new_milestone_practices = 0
+                                        else:
+                                            no_new_milestone_practices += 1
+                                            if no_new_milestone_practices >= 2:
+                                                practice_warnings.append(
+                                                    f"{no_new_milestone_practices} modified practices unlocked 0 new milestones "
+                                                    f"(still missing on {call['arena']}: {still_missing[:5]}); reducing action errors "
+                                                    f"or tuning existing drills/belts alone will not beat incumbent "
+                                                    f"{arena_base['mean_progress']}—target a missing milestone and use building() "
+                                                    "to diagnose stalled blocks."
+                                                )
                         else:
                             zero_action_versions.add(result["version"])
                             note = "practice performed no game actions (read-only probe?); replace player.py with a real playable policy before finishing"
@@ -728,6 +815,11 @@ def develop(store, model, number, profile, parent, context, max_steps):
                         failed_practice_streak += 1
                         total_failed_practices += 1
                         practice_failed = True
+                        if "process closed stdout, exit=0" in str(report.get("error", "")):
+                            practice_warnings.append(
+                                "player.py exited 0 early; use game_spec for static vanilla catalog/block specs instead of "
+                                "overwriting player.py with throwaway probes, or keep player.py running until EOF."
+                            )
                 elif tool == "submit":
                     summary = {k: str(call[k])[:1400] for k in ("hypothesis", "change", "expected")}
                     check_general(summary)
@@ -756,6 +848,7 @@ def develop(store, model, number, profile, parent, context, max_steps):
                                 "make a targeted edit or move on to practice/submit.")
             if isinstance(result, dict) and result.get("note"):
                 warnings.append(result["note"])
+            warnings.extend(practice_warnings)
             if repeat_info and repeat_info[0] == "warn":
                 _, period, _ = repeat_info
                 if period == 1:
