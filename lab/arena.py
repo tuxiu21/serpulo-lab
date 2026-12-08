@@ -298,6 +298,7 @@ class PlayerBroker:
     def __init__(self, arena, events, model=None):
         self.arena, self.events, self.model = arena, events, model
         self.calls, self.errors = Counter(), Counter()
+        self.accepted_actions = 0
         self.latest_op = self.latest_action = None
         self.decision = None
 
@@ -330,6 +331,8 @@ class PlayerBroker:
             reply = {"error": "unavailable operation"}
         if isinstance(reply, dict) and "error" in reply:
             self.errors[str(reply["error"])[:140]] += 1
+        elif op in ACTIONS:
+            self.accepted_actions += 1
         if op in ACTIONS:
             self.latest_action = op
         self.events.game(q, reply)
@@ -458,7 +461,8 @@ def play(files, alias, seconds, purpose, model=None, abort=None):
             if not (broker.calls.keys() & (READS | ACTIONS)):
                 raise CandidateError("player made no game observations or actions")
             report = {**metadata, **summarize(samples, outcome), "duration": samples[-1]["t"],
-                      "requests": dict(broker.calls), "action_errors": broker.errors.most_common(5)}
+                      "requests": dict(broker.calls), "accepted_actions": broker.accepted_actions,
+                      "action_errors": broker.errors.most_common(5)}
             if broker.decision:
                 report["decision"] = broker.decision
     except (Exception, KeyboardInterrupt) as exc:
