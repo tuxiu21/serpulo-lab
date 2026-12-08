@@ -5,7 +5,7 @@ import re
 import threading
 from pathlib import Path
 
-from .arena import CandidateMatchError, play, prune_matches
+from .arena import CandidateMatchError, play, prune_matches, summarize
 from .common import ACTIONS, DATA, MAPS, TRAINING, CandidateError, LabError
 from .sandbox import Worker, source_id, source_path
 
@@ -46,13 +46,13 @@ scripts tied to a particular map. Keep stored experiment notes generic as well. 
 read only ordinary player observations. The judge uses the stock server at normal speed.
 Evaluation and promotion:
 - The judge runs paired eval_seconds matches against the incumbent on each arena in eval_arenas (plus blind validation on standard). Promotion requires no per-arena win/loss regression and a strictly higher (wins, -losses, mean_progress).
-- progress = 100*enemy_core_damage + 25*enemy_base_damage + units (3..6, log-scaled 1..12) + heavy (5..8, log-scaled 1..6) + binary milestones (factories 1.0, power_gen 1.0, silicon 1.0, drills 0.5, smelters 0.5, graphite 0.5). Raw ore totals (copper/lead/titanium), extra drills/buildings beyond 1, or fewer action errors alone do not raise progress unless they unlock a missing milestone, unit production, or enemy damage.
+- progress = 100*enemy_core_damage + 25*enemy_base_damage + peak alive units (3..6, log-scaled 1..12) + peak alive heavy (5..8, log-scaled 1..6) + binary milestones (factories 1.0, power_gen 1.0, silicon 1.0, drills 0.5, smelters 0.5, graphite 0.5). Raw ore totals (copper/lead/titanium), extra drills/buildings beyond 1, or fewer action errors alone do not raise progress unless they unlock a missing milestone, unit production, or enemy damage.
 - Check incumbent_baseline and recent_experiments first: do not repeat hypotheses that already failed or tied. Minor action_errors on the incumbent do not cap progress when the incumbent already achieves those milestones, and short practices (< eval_seconds) may not reach late milestones yet. Target a concrete gap in missing_milestones (or higher unit/damage output) that can strictly raise mean_progress, keep the incumbent's existing milestones working across all training arenas, and verify the new milestone is non-zero in practice before submitting.
 Engineering approach:
 - Keep code modular (split helpers like map scanning, routing, power, economy, production, combat into clean modules imported by player.py).
 - Build incrementally on the incumbent's existing modules in /work (already provided in sources) using edit for targeted changes instead of rewriting working files from scratch. If an edit or rewrite breaks existing milestones in practice, call restore_champion (for one file or all of /work) to recover cleanly rather than stacking patches on a broken tree.
 - Choose one concrete, testable bottleneck per round based on recent reports and practice diagnostics (e.g. working conveyors into core, power grid generation & node links, feeding smelters & unit factories, configuring unit production, commanding squads to destroy enemy defenses & cores, scaling up tech tiers). Inspect stalled buildings directly with building(x, y) during practice to verify power, items, config, and production progress.
-- Always test edits with practice before submitting, inspect stderr_tail / failed_actions / gains, fix bugs, and reserve steps to run sh build.sh and call submit cleanly.
+- Always test your final edits with practice across all eval_arenas before submitting, inspect stderr_tail / failed_actions / gains, fix bugs, and reserve steps to run sh build.sh and call submit cleanly.
 - Keep exploration brief (use game_spec for static vanilla catalog/block specs instead of overwriting player.py with throwaway probes; never leave a probe as player.py when steps run low). Prior candidates' file lists appear in recent_experiments and can be inspected with read_version; reusable generic notes/helpers (no map data) may be kept in /work.
 - Practice snapshots /work (not /tmp), builds and runs player.py in a separate container, and copies logs into /tmp/last-player.log (last 48 KB; print short one-line records to stderr), /tmp/last-actions.jsonl, and /tmp/last-observations.jsonl (keeps first + recent entries per op so self polls do not evict area/building/units; entries >96 KB truncated to {t,op,request,truncated,prefix}). Keep one-off diagnostic files in /tmp.
 Use the supplied native function tools one at a time. If this provider exposes text only,
@@ -467,8 +467,8 @@ def _milestone_value(report, name):
     return (gains.get(name, 0) or 0) if isinstance(gains, dict) else 0
 
 
-def _incumbent_baseline(rows, parent, exclude_round):
-    """Build a compact, map-agnostic baseline of the current champion from its latest training comparison."""
+def _incumbent_comparison(rows, parent, exclude_round):
+    """Locate the latest completed training comparison matches for the current incumbent."""
     picked = None
     for row in rows:
         if row["id"] == exclude_round:
@@ -494,12 +494,50 @@ def _incumbent_baseline(rows, parent, exclude_round):
     for mid in match_ids:
         game = _match_report(mid, "comparison")
         if game:
-            by_arena.setdefault(game["arena"], []).append(game)
+            by_arena.setdefault(game["arena"], []).append((mid, game))
     if not by_arena:
         return None
+    return round_id, side_summary, by_arena
+
+
+def _load_match_samples(match_id):
+    path = DATA / "matches" / match_id / "samples.json"
+    try:
+        data = json.loads(path.read_text())
+    except (OSError, ValueError):
+        return None
+    if isinstance(data, list) and data and isinstance(data[0], dict):
+        return data
+    return None
+
+
+def _incumbent_at_duration(samples_list, duration):
+    """Compute time-matched aggregate incumbent progress and milestones up to duration seconds."""
+    if not samples_list:
+        return None
+    reps = []
+    cutoff = float(duration) + 2.0
+    for samples in samples_list:
+        sub = [s for s in samples if float(s.get("t", 0.0)) <= cutoff] or samples[:1]
+        reps.append(summarize(sub, "timeout"))
+    if not reps:
+        return None
+    achieved = [m for m in SCORED_MILESTONES if any(_milestone_value(r, m) > 0 for r in reps)]
+    return {
+        "mean_progress": round(sum(float(r.get("progress", 0.0)) for r in reps) / len(reps), 3),
+        "achieved_milestones": achieved,
+    }
+
+
+def _incumbent_baseline(rows, parent, exclude_round):
+    """Build a compact, map-agnostic baseline of the current champion from its latest training comparison."""
+    comp = _incumbent_comparison(rows, parent, exclude_round)
+    if comp is None:
+        return None
+    round_id, side_summary, by_arena = comp
     arenas = {}
     for arena in sorted(by_arena):
-        games = by_arena[arena]
+        games = [g for _, g in by_arena[arena]]
         achieved = [m for m in SCORED_MILESTONES if any(_milestone_value(g, m) > 0 for g in games)]
         missing = [m for m in SCORED_MILESTONES if all(_milestone_value(g, m) <= 0 for g in games)]
         max_gains = {}
@@ -719,6 +757,13 @@ def develop(store, model, number, profile, parent, context, max_steps):
     parent_files = store.files(parent)
     recent_rows = store.history(profile, 20)
     baseline = _incumbent_baseline(recent_rows, parent, number)
+    incumbent_comp = _incumbent_comparison(recent_rows, parent, number)
+    incumbent_samples = {}
+    if incumbent_comp is not None:
+        for arena, pairs in incumbent_comp[2].items():
+            loaded = [s for mid, _ in pairs if (s := _load_match_samples(mid))]
+            if loaded:
+                incumbent_samples[arena] = loaded
     history = []
     stagnant_evals = []
     stagnant_streak_open = True
@@ -786,12 +831,16 @@ def develop(store, model, number, profile, parent, context, max_steps):
     zero_action_versions = set()
     version_practices = {}
     incumbent_practices = {}
-    warned_submit_versions = set()
+    warned_submit_checks = set()
+    modified_practiced_arenas = set()
     failed_practice_streak = 0
     total_failed_practices = 0
     no_new_milestone_practices = 0
     regression_streak = 0
     blocked_repeat_streak = 0
+    shell_no_edit_streak = 0
+    shell_error_streak = 0
+    last_workspace_ver = parent
     stuck_abort = False
     last_good_files = None
     last_good_score = None
@@ -846,17 +895,63 @@ def develop(store, model, number, profile, parent, context, max_steps):
                         f"blocked repetitive shell loop ({shell_template_streak}x consecutive commands differing only in numbers); "
                         "aggregate your inspection in one script or choose a different action (edit code, run practice, or submit)"
                     )
+                if tool == "shell" and shell_no_edit_streak >= 16:
+                    step_blocked = True
+                    raise ValueError(
+                        f"blocked prolonged shell-only loop ({shell_no_edit_streak} consecutive shell calls without modifying code or practicing); "
+                        "edit code, run practice, or submit"
+                    )
+                if tool == "shell" and shell_error_streak >= 6:
+                    step_blocked = True
+                    raise ValueError(
+                        f"blocked repeated failing shell commands ({shell_error_streak} consecutive shell errors); "
+                        "fix the command syntax or switch to read/edit/write tools"
+                    )
                 if tool in WORKSPACE_TOOLS:
                     result = workspace_call(dev, call)
+                    if tool == "shell":
+                        shell_error_streak = 0
+                        shell_no_edit_streak += 1
+                        if shell_no_edit_streak >= 8:
+                            try:
+                                cur_snap_ver = source_id(dev.snapshot())
+                            except (CandidateError, ValueError):
+                                cur_snap_ver = last_workspace_ver
+                            if cur_snap_ver != last_workspace_ver:
+                                last_workspace_ver = cur_snap_ver
+                                shell_no_edit_streak = 0
+                    else:
+                        shell_no_edit_streak = 0
+                        shell_error_streak = 0
+                        if tool in ("edit", "write", "delete"):
+                            last_workspace_ver = None
                 elif tool == "game_spec":
+                    shell_no_edit_streak = 0
+                    shell_error_streak = 0
                     result = lookup_game_spec(call.get("query", "catalog"))
                 elif tool == "read_version":
+                    shell_no_edit_streak = 0
+                    shell_error_streak = 0
                     if call["version"] not in allowed_versions:
                         raise ValueError("choose a recent candidate or incumbent")
                     result = store.files(call["version"])[source_path(call["path"])][:16000]
                 elif tool == "restore_champion":
-                    result = restore_champion_files(dev, parent_files, path=call.get("path"))
+                    shell_no_edit_streak = 0
+                    shell_error_streak = 0
+                    restore_path = call.get("path")
+                    result = restore_champion_files(dev, parent_files, path=restore_path)
+                    regression_streak = 0
+                    if not restore_path:
+                        last_good_files = None
+                        last_good_score = None
+                        no_new_milestone_practices = 0
+                        modified_practiced_arenas.clear()
+                        last_workspace_ver = parent
+                    else:
+                        last_workspace_ver = None
                 elif tool == "practice":
+                    shell_no_edit_streak = 0
+                    shell_error_streak = 0
                     if call["arena"] not in TRAINING:
                         raise ValueError("practice arenas: A, B")
                     duration = max(10, min(600, int(call.get("seconds", 35))))
@@ -876,6 +971,7 @@ def develop(store, model, number, profile, parent, context, max_steps):
                             f"on arena {call['arena']}; modify code before practicing again"
                         )
                     result = practice(dev, model, call["arena"], duration, practices, store)
+                    last_workspace_ver = result["version"]
                     allowed_versions.add(result["version"])
                     pair = (result["version"], call["arena"])
                     if practiced_pairs.get(pair, 0) >= 1:
@@ -887,9 +983,11 @@ def develop(store, model, number, profile, parent, context, max_steps):
                         failed_practice_streak = 0
                         performed_action = _performed_action(report)
                         arena_base = (baseline.get("arenas") or {}).get(call["arena"]) if baseline else None
+                        at_t = _incumbent_at_duration(incumbent_samples.get(call["arena"]), duration)
                         unlocked = []
                         not_yet_hit = []
                         still_missing = []
+                        missed_at_t = None
                         prog = float(report.get("progress") or 0.0)
                         if arena_base:
                             inc_achieved = arena_base["achieved_milestones"]
@@ -907,6 +1005,10 @@ def develop(store, model, number, profile, parent, context, max_steps):
                                 "incumbent_not_seen": not_yet_hit,
                                 "still_missing": still_missing,
                             }
+                            if at_t is not None:
+                                missed_at_t = [m for m in at_t["achieved_milestones"] if _milestone_value(report, m) <= 0]
+                                delta["incumbent_at_practice_seconds"] = at_t["mean_progress"]
+                                delta["incumbent_not_seen_at_practice_seconds"] = missed_at_t
                             if result["version"] == parent:
                                 delta["is_incumbent"] = True
                             result["baseline_delta"] = delta
@@ -917,35 +1019,53 @@ def develop(store, model, number, profile, parent, context, max_steps):
                         if performed_action:
                             zero_action_versions.discard(result["version"])
                             snap = store.files(result["version"])
-                            if _has_meaningful_change(snap, parent_files):
-                                inc_ref = float(arena_base["mean_progress"]) if arena_base else 0.0
-                                cand_score = (len(unlocked), round(prog - inc_ref, 3))
-                                if last_good_files is None or last_good_score is None or cand_score >= last_good_score:
-                                    last_good_files = snap
-                                    last_good_score = cand_score
+                            severe_regression = False
+                            missed_expected = not_yet_hit
+                            time_matched_prog_drop = False
                             if result["version"] != parent:
-                                version_practices.setdefault(result["version"], []).append({
-                                    "arena": call["arena"],
-                                    "seconds": duration,
-                                    "progress": report.get("progress"),
-                                    "unlocked": unlocked,
-                                    "not_yet_hit": not_yet_hit,
-                                })
+                                modified_practiced_arenas.add(call["arena"])
                                 if arena_base:
                                     inc_prac = incumbent_practices.get(call["arena"])
                                     beat_by_inc_prac = (
                                         inc_prac is not None and duration >= inc_prac[0] and prog < inc_prac[1]
                                     )
-                                    severe_regression = bool(
-                                        not_yet_hit and (duration >= 180 or (duration >= 120 and len(not_yet_hit) >= 2))
-                                    ) or beat_by_inc_prac
+                                    if at_t is not None:
+                                        missed_expected = missed_at_t
+                                        time_matched_prog_drop = (duration >= 120 and prog < at_t["mean_progress"] - 0.15)
+                                        severe_regression = (
+                                            bool(missed_expected and duration >= 90)
+                                            or time_matched_prog_drop
+                                            or beat_by_inc_prac
+                                        )
+                                    else:
+                                        missed_expected = not_yet_hit
+                                        severe_regression = bool(
+                                            not_yet_hit and (duration >= 180 or (duration >= 120 and len(not_yet_hit) >= 2))
+                                        ) or beat_by_inc_prac
                                     if severe_regression:
                                         regression_streak += 1
-                                        if not_yet_hit:
+                                        if missed_expected and at_t is not None:
+                                            msg = (
+                                                f"Practice on arena {call['arena']} ({duration}s) did not achieve incumbent "
+                                                f"milestone(s) {missed_expected} (progress {report.get('progress')} vs incumbent "
+                                                f"{at_t['mean_progress']} at {duration}s / {arena_base['mean_progress']} at {eval_seconds}s); "
+                                                "verify this is not a regression before submitting."
+                                            )
+                                        elif missed_expected and at_t is None:
                                             msg = (
                                                 f"Practice on arena {call['arena']} ({duration}s) did not achieve incumbent "
                                                 f"milestone(s) {not_yet_hit} (progress {report.get('progress')} vs incumbent "
                                                 f"{arena_base['mean_progress']} at {eval_seconds}s); verify this is not a regression before submitting."
+                                            )
+                                        elif time_matched_prog_drop:
+                                            extra = (
+                                                f" despite unlocking {unlocked} (check whether peak alive units or another term dropped)"
+                                                if unlocked else ""
+                                            )
+                                            msg = (
+                                                f"Practice on arena {call['arena']} ({duration}s) scored {report.get('progress')} "
+                                                f"vs incumbent {at_t['mean_progress']} at {duration}s{extra}; "
+                                                "verify this is not a regression before submitting."
                                             )
                                         else:
                                             msg = (
@@ -961,8 +1081,12 @@ def develop(store, model, number, profile, parent, context, max_steps):
                                         practice_warnings.append(msg)
                                     elif duration >= 120:
                                         regression_streak = 0
+                                    beat_inc_at_t = (
+                                        (at_t is not None and prog > at_t["mean_progress"] + 0.05)
+                                        or (inc_prac is not None and duration <= inc_prac[0] and prog > inc_prac[1] + 0.05)
+                                    )
                                     if duration >= 120:
-                                        if unlocked:
+                                        if unlocked or beat_inc_at_t:
                                             no_new_milestone_practices = 0
                                         else:
                                             no_new_milestone_practices += 1
@@ -974,6 +1098,33 @@ def develop(store, model, number, profile, parent, context, max_steps):
                                                     f"{arena_base['mean_progress']}—target a missing milestone and use building() "
                                                     "to diagnose stalled blocks."
                                                 )
+                                version_practices.setdefault(result["version"], []).append({
+                                    "arena": call["arena"],
+                                    "seconds": duration,
+                                    "progress": report.get("progress"),
+                                    "unlocked": unlocked,
+                                    "not_yet_hit": not_yet_hit,
+                                    "missed_expected": missed_expected,
+                                    "incumbent_at_t": at_t["mean_progress"] if at_t is not None else None,
+                                    "time_matched_prog_drop": time_matched_prog_drop,
+                                    "severe_regression": severe_regression,
+                                })
+                            if _has_meaningful_change(snap, parent_files):
+                                clearly_broken_fallback = (
+                                    severe_regression
+                                    and not unlocked
+                                    and duration >= 120
+                                    and bool(missed_expected or time_matched_prog_drop)
+                                )
+                                if not clearly_broken_fallback:
+                                    inc_ref = (
+                                        at_t["mean_progress"] if at_t is not None
+                                        else (float(arena_base["mean_progress"]) if arena_base else 0.0)
+                                    )
+                                    cand_score = (0 if severe_regression else 1, len(unlocked), round(prog - inc_ref, 3))
+                                    if last_good_files is None or last_good_score is None or cand_score >= last_good_score:
+                                        last_good_files = snap
+                                        last_good_score = cand_score
                         else:
                             zero_action_versions.add(result["version"])
                             if result["version"] != parent:
@@ -994,6 +1145,8 @@ def develop(store, model, number, profile, parent, context, max_steps):
                                 "overwriting player.py with throwaway probes, or keep player.py running until EOF."
                             )
                 elif tool == "submit":
+                    shell_no_edit_streak = 0
+                    shell_error_streak = 0
                     summary = {k: str(call[k])[:1400] for k in ("hypothesis", "change", "expected")}
                     check_general(summary)
                     files = candidate_source(dev, parent_files)
@@ -1010,21 +1163,58 @@ def develop(store, model, number, profile, parent, context, max_steps):
                         )
                     cur_pracs = version_practices.get(cur_id) or []
                     steps_left_now = max_steps - i - 1
-                    if (
-                        cur_pracs
-                        and steps_left_now >= 2
-                        and cur_id not in warned_submit_versions
-                        and all(not p["unlocked"] for p in cur_pracs)
-                        and any(p["seconds"] >= 120 and len(p["not_yet_hit"]) >= 2 for p in cur_pracs)
-                    ):
-                        worst = max(cur_pracs, key=lambda p: len(p["not_yet_hit"]))
-                        warned_submit_versions.add(cur_id)
-                        raise ValueError(
-                            f"refused premature submit: source {cur_id[:10]} regressed in practice on arena {worst['arena']} "
-                            f"({worst['seconds']}s, progress {worst['progress']}, missing incumbent milestones {worst['not_yet_hit']}, "
-                            "0 new milestones unlocked). Fix the regression or call restore_champion to revert broken files; "
-                            "if you are certain this improves over eval_seconds, call submit again."
+                    submit_key = (cur_id, len(cur_pracs))
+                    if steps_left_now >= 2 and submit_key not in warned_submit_checks:
+                        if not cur_pracs:
+                            warned_submit_checks.add(submit_key)
+                            raise ValueError(
+                                f"refused unverified submit: current source {cur_id[:10]} has not passed practice since your "
+                                f"last edit; run practice on arena {eval_arenas[0]} to verify your changes before submitting "
+                                "(or call submit again to override)."
+                            )
+                        lost_no_gain = [
+                            p for p in cur_pracs
+                            if not p["unlocked"] and (
+                                (p.get("incumbent_at_t") is not None and p["seconds"] >= 90 and p.get("missed_expected"))
+                                or (p.get("incumbent_at_t") is None and p["seconds"] >= 120 and len(p["not_yet_hit"]) >= 2)
+                            )
+                        ]
+                        all_below_t = all(
+                            p.get("incumbent_at_t") is not None
+                            and p["seconds"] >= 120
+                            and float(p.get("progress") or 0.0) < p["incumbent_at_t"] - 0.15
+                            for p in cur_pracs
                         )
+                        if lost_no_gain:
+                            worst = max(lost_no_gain, key=lambda p: len(p.get("missed_expected") or p["not_yet_hit"]))
+                            missed = worst.get("missed_expected") or worst["not_yet_hit"]
+                            warned_submit_checks.add(submit_key)
+                            raise ValueError(
+                                f"refused premature submit: source {cur_id[:10]} regressed in practice on arena {worst['arena']} "
+                                f"({worst['seconds']}s, progress {worst['progress']}, missing incumbent milestones {missed}, "
+                                "0 new milestones unlocked). Fix the regression or call restore_champion to revert broken files; "
+                                "if you are certain this improves over eval_seconds, call submit again."
+                            )
+                        if all_below_t:
+                            worst = min(cur_pracs, key=lambda p: float(p.get("progress") or 0.0) - p["incumbent_at_t"])
+                            warned_submit_checks.add(submit_key)
+                            raise ValueError(
+                                f"refused premature submit: source {cur_id[:10]} scored below time-matched incumbent across "
+                                f"practiced arenas (e.g. arena {worst['arena']} {worst['seconds']}s: {worst['progress']} vs "
+                                f"incumbent {worst['incumbent_at_t']}). Fix the regression (check peak alive units or stalled blocks) "
+                                "or call submit again if you are certain it improves over eval_seconds."
+                            )
+                        if len(eval_arenas) > 1:
+                            tested_arenas = {p["arena"] for p in cur_pracs}
+                            missing_arenas = [a for a in eval_arenas if a not in tested_arenas]
+                            if missing_arenas:
+                                warned_submit_checks.add(submit_key)
+                                raise ValueError(
+                                    f"refused single-arena submit: source {cur_id[:10]} was only practiced on "
+                                    f"{sorted(tested_arenas)} (missing eval arena(s): {missing_arenas}); run practice on "
+                                    f"arena {missing_arenas[0]} to verify cross-map generalization before submitting "
+                                    "(or call submit again to override)."
+                                )
                     trace.write(json.dumps({"step": i+1, "result": "submitted for evaluation"})+"\n")
                     return files, {**summary, "practices": practices}
                 else:
@@ -1033,6 +1223,9 @@ def develop(store, model, number, profile, parent, context, max_steps):
                 if call_sig is None:
                     call_history.append(None)
                     shell_templates.append(None)
+                if tool == "shell" and not step_blocked:
+                    shell_error_streak += 1
+                    shell_no_edit_streak += 1
                 result = {"error": str(error)[:3500]}
                 print(f"  development feedback: {str(error)[:240]}", flush=True)
             if step_blocked:
@@ -1045,7 +1238,7 @@ def develop(store, model, number, profile, parent, context, max_steps):
             if isinstance(result, str) and result.startswith("unchanged "):
                 warnings.append("write made no change because the file already had identical content; "
                                 "make a targeted edit or move on to practice/submit.")
-            if isinstance(result, dict) and result.get("note"):
+            if tool == "practice" and isinstance(result, dict) and result.get("note"):
                 warnings.append(result["note"])
             warnings.extend(practice_warnings)
             if repeat_info and repeat_info[0] == "warn":
@@ -1061,6 +1254,16 @@ def develop(store, model, number, profile, parent, context, max_steps):
                     "4 consecutive nearly-identical shell commands (differing only in numbers); "
                     "combine your query into one script or move on to editing/practicing."
                 )
+            if tool == "shell" and not step_blocked and shell_no_edit_streak in (8, 12):
+                warnings.append(
+                    f"{shell_no_edit_streak} consecutive shell calls without modifying code or practicing; "
+                    "combine log queries into one command and move on to editing/practicing."
+                )
+            if tool == "shell" and not step_blocked and shell_error_streak in (4, 5):
+                warnings.append(
+                    f"{shell_error_streak} consecutive shell commands failed; "
+                    "fix the command syntax or switch to read/edit/write tools."
+                )
             if 3 <= blocked_repeat_streak < 6:
                 warnings.append(
                     f"Blocked {blocked_repeat_streak} times in a row; this session will abort at 6 consecutive blocks "
@@ -1072,6 +1275,13 @@ def develop(store, model, number, profile, parent, context, max_steps):
             if steps_left in (16, 12) and last_good_files is None:
                 warnings.append(f"No modified playable policy has passed practice yet ({steps_left} steps left): stop probing, "
                                 "implement a targeted improvement to the incumbent's modules, and test it with practice.")
+            if steps_left in (10, 6) and len(eval_arenas) > 1 and modified_practiced_arenas:
+                missing_arenas = [a for a in eval_arenas if a not in modified_practiced_arenas]
+                if missing_arenas:
+                    warnings.append(
+                        f"Modified code has only been practiced on {sorted(modified_practiced_arenas)} so far; "
+                        f"reserve a step to practice on {missing_arenas} before submitting."
+                    )
             if steps_left <= 6:
                 warnings.append("Few steps left: ensure player.py is your improved playable policy (not a temporary probe you "
                                 "wrote earlier this round), verify with practice, and call submit only with real changes over the champion.")
@@ -1113,7 +1323,7 @@ def develop(store, model, number, profile, parent, context, max_steps):
                 raise CandidateError("working tree performed no game actions in practice")
             note = "step limit reached; evaluating the last buildable working tree"
         except (ValueError, CandidateError) as error:
-            if last_good_files is None:
+            if str(error).startswith("source unchanged") or last_good_files is None:
                 raise CandidateError(f"development budget finished: {error}") from error
             check_general(last_good_files)
             with Worker(last_good_files) as clean:

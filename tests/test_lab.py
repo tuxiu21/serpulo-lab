@@ -302,12 +302,14 @@ class DeveloperTests(unittest.TestCase):
             same_write = {"tool_calls": [{"id": "w", "function": {"name": "write", "arguments": json.dumps({"path": "player.py", "content": parent_files["player.py"]})}}]}
             changed_write = {"tool_calls": [{"id": "w4", "function": {"name": "write", "arguments": json.dumps({"path": "player.py", "content": "# updated\n"})}}]}
             submit_call = {"tool_calls": [{"id": "s1", "function": {"name": "submit", "arguments": json.dumps({"hypothesis": "h", "change": "c", "expected": "e"})}}]}
+            submit_call2 = {"tool_calls": [{"id": "s2", "function": {"name": "submit", "arguments": json.dumps({"hypothesis": "h", "change": "c", "expected": "e"})}}]}
             calls = iter([
                 same_write,
                 {**same_write, "tool_calls": [{**same_write["tool_calls"][0], "id": "w2"}]},
                 {**same_write, "tool_calls": [{**same_write["tool_calls"][0], "id": "w3"}]},
                 changed_write,
                 submit_call,
+                submit_call2,
             ])
 
             class FakeModel:
@@ -397,9 +399,10 @@ class DeveloperTests(unittest.TestCase):
                 tc("c10", "practice", {"arena": "A", "seconds": 10}),
                 tc("c11", "write", {"path": "player.py", "content": "# probe 3\n"}),
                 tc("c12", "practice", {"arena": "A", "seconds": 10}),
-                # 13-14: fix policy and submit
+                # 13-15: fix policy and submit (first submit hits unverified soft guard; 2nd confirms)
                 tc("c13", "write", {"path": "player.py", "content": "# working policy\n"}),
                 tc("c14", "submit", {"hypothesis": "h", "change": "c", "expected": "e"}),
+                tc("c15", "submit", {"hypothesis": "h", "change": "c", "expected": "e"}),
             ])
 
             class FakeModel:
@@ -963,6 +966,7 @@ class DeveloperTests(unittest.TestCase):
                 {"tool_calls": [{"id": "rv1", "function": {"name": "read_version", "arguments": json.dumps({"version": prac2, "path": "player.py"})}}]},
                 {"tool_calls": [{"id": "w1", "function": {"name": "write", "arguments": json.dumps({"path": "player.py", "content": "# r4\n"})}}]},
                 {"tool_calls": [{"id": "s1", "function": {"name": "submit", "arguments": json.dumps({"hypothesis": "h", "change": "c", "expected": "e"})}}]},
+                {"tool_calls": [{"id": "s2", "function": {"name": "submit", "arguments": json.dumps({"hypothesis": "h", "change": "c", "expected": "e"})}}]},
             ])
 
             class FakeModel:
@@ -1083,7 +1087,8 @@ class DeveloperTests(unittest.TestCase):
                 tc("c7", "practice", {"arena": "B", "seconds": 200}),
                 tc("c8", "write", {"path": "player.py", "content": "# mod3\n"}),
                 tc("c9", "practice", {"arena": "B", "seconds": 200}),
-                tc("c10", "submit", {"hypothesis": "h", "change": "c", "expected": "e"}),
+                tc("c10", "practice", {"arena": "A", "seconds": 200}),
+                tc("c11", "submit", {"hypothesis": "h", "change": "c", "expected": "e"}),
             ])
 
             practice_replies = iter([
@@ -1091,6 +1096,7 @@ class DeveloperTests(unittest.TestCase):
                 {"report": {"outcome": "timeout", "progress": 3.0, "gains": {"drills": 6, "smelters": 1, "power_gen": 29, "silicon": 1}, "requests": {"self": 10, "build": 5}}},
                 {"report": {"outcome": "timeout", "progress": 2.5, "gains": {"drills": 4, "smelters": 0, "factories": 1, "power_gen": 90}, "requests": {"self": 10, "build": 5}}},
                 {"report": {"outcome": "timeout", "progress": 4.0, "gains": {"drills": 4, "smelters": 1, "factories": 1, "power_gen": 90, "silicon": 50}, "requests": {"self": 10, "build": 5}}},
+                {"report": {"outcome": "timeout", "progress": 4.0, "gains": {"drills": 8, "smelters": 1, "factories": 1, "power_gen": 29, "silicon": 120}, "requests": {"self": 10, "build": 5}}},
             ])
 
             class FakeModel:
@@ -1380,10 +1386,11 @@ class RegressionGuardAndRestoreTests(unittest.TestCase):
                 tc("c7", "submit", {"hypothesis": "h", "change": "c", "expected": "e"}),
                 # 8. Restore champion via restore_champion tool (resetting extra files too).
                 tc("c8", "restore_champion", {}),
-                # 9-11. Write good working code, practice (4.0), then write worse code & hit step limit? No: submit after confirming!
+                # 9-12. Write good working code, practice both B and A, then submit cleanly.
                 tc("c9", "write", {"path": "player.py", "content": "# improved\n"}),
                 tc("c10", "practice", {"arena": "B", "seconds": 150}),
-                tc("c11", "submit", {"hypothesis": "h", "change": "c", "expected": "e"}),
+                tc("c11", "practice", {"arena": "A", "seconds": 150}),
+                tc("c12", "submit", {"hypothesis": "h", "change": "c", "expected": "e"}),
             ])
 
             practice_replies = iter([
@@ -1393,8 +1400,9 @@ class RegressionGuardAndRestoreTests(unittest.TestCase):
                 {"report": {"outcome": "timeout", "progress": 1.0, "gains": {"drills": 0, "smelters": 0, "power_gen": 0, "factories": 0, "silicon": 100}, "requests": {"self": 350, "mine": 1}, "accepted_actions": 0, "action_errors": [["tile cannot be mined", 1]]}},
                 # Severely regressing rewrite A 150s (like R76!)
                 {"report": {"outcome": "timeout", "progress": 1.0, "gains": {"drills": 8, "smelters": 1, "power_gen": 0, "factories": 0, "silicon": 0}, "requests": {"self": 280, "build": 90}, "accepted_actions": 75}},
-                # Improved policy on B 150s unlocking silicon
+                # Improved policy on B 150s unlocking silicon, then verified on A 150s
                 {"report": {"outcome": "timeout", "progress": 4.0, "gains": {"drills": 4, "smelters": 1, "factories": 1, "power_gen": 80, "silicon": 40}, "requests": {"self": 280, "build": 95}, "accepted_actions": 94}},
+                {"report": {"outcome": "timeout", "progress": 4.0, "gains": {"drills": 8, "smelters": 1, "factories": 1, "power_gen": 29, "silicon": 120}, "requests": {"self": 280, "build": 95}, "accepted_actions": 94}},
             ])
 
             class FakeModel:
@@ -1524,3 +1532,364 @@ class RegressionGuardAndRestoreTests(unittest.TestCase):
             # Fallback kept the 4.5 snapshot instead of being overwritten by the later 1.0 regression!
             self.assertEqual(files["player.py"], "# good-4.5\n")
             self.assertIn("fell back to last passing practice snapshot", draft["submission"])
+
+    def test_time_matched_baseline_delta_and_regression_guards(self):
+        self.assertIn("peak alive units", SYSTEM)
+        self.assertIn("peak alive heavy", SYSTEM)
+        with tempfile.TemporaryDirectory() as temp, patch("lab.state.DATA", Path(temp)), patch("lab.training.DATA", Path(temp)):
+            store = Store()
+            self.addCleanup(store.db.close)
+            matches_dir = Path(temp) / "matches"
+
+            def write_match(mid, arena, samples):
+                d = matches_dir / mid
+                d.mkdir(parents=True, exist_ok=True)
+                rep = summarize(samples, "timeout")
+                (d / "samples.json").write_text(json.dumps(samples))
+                (d / "result.json").write_text(json.dumps({
+                    "arena": arena, "purpose": "comparison", "wave": 1, "duration": samples[-1]["t"],
+                    "requests": {"self": 100, "build": 50}, "accepted_actions": 50, "action_errors": [],
+                    **rep,
+                }))
+                return rep
+
+            # Arena A incumbent: 3.0 at 150s (no factory/units yet), 4.0 at 170s, 7.811 at 200s, 9.432 at 480s.
+            samples_a = [
+                {"t": 0.0, "enemy_hp": 1000, "enemy_base_hp": 100000, "drills": 0, "smelters": 0, "factories": 0, "reconstructors": 0, "power_gen": 0, "units": 0, "heavy": 0, "silicon": 0, "graphite": 0, "titanium": 0, "lead": 0, "copper": 0, "wave": 1},
+                {"t": 120.0, "enemy_hp": 1000, "enemy_base_hp": 100000, "drills": 8, "smelters": 1, "factories": 0, "reconstructors": 0, "power_gen": 29, "units": 0, "heavy": 0, "silicon": 1, "graphite": 0, "titanium": 0, "lead": 0, "copper": 0, "wave": 1},
+                {"t": 170.0, "enemy_hp": 1000, "enemy_base_hp": 100000, "drills": 8, "smelters": 1, "factories": 1, "reconstructors": 0, "power_gen": 29, "units": 0, "heavy": 0, "silicon": 5, "graphite": 0, "titanium": 0, "lead": 0, "copper": 10, "wave": 1},
+                {"t": 200.0, "enemy_hp": 1000, "enemy_base_hp": 100000, "drills": 8, "smelters": 1, "factories": 1, "reconstructors": 0, "power_gen": 29, "units": 2, "heavy": 0, "silicon": 10, "graphite": 0, "titanium": 0, "lead": 0, "copper": 40, "wave": 1},
+                {"t": 480.0, "enemy_hp": 1000, "enemy_base_hp": 100000, "drills": 8, "smelters": 1, "factories": 1, "reconstructors": 0, "power_gen": 29, "units": 7, "heavy": 0, "silicon": 127, "graphite": 0, "titanium": 0, "lead": 0, "copper": 480, "wave": 1},
+            ]
+            # Arena B incumbent: 8.096 (units=5) at 180s, 8.57 (units=8) at 480s.
+            samples_b = [
+                {"t": 0.0, "enemy_hp": 1000, "enemy_base_hp": 300000, "drills": 0, "smelters": 0, "factories": 0, "reconstructors": 0, "power_gen": 0, "units": 0, "heavy": 0, "silicon": 1000, "graphite": 0, "titanium": 0, "lead": 0, "copper": 0, "wave": 1},
+                {"t": 180.0, "enemy_hp": 1000, "enemy_base_hp": 300000, "drills": 4, "smelters": 1, "factories": 1, "reconstructors": 0, "power_gen": 89, "units": 5, "heavy": 0, "silicon": 800, "graphite": 0, "titanium": 0, "lead": 0, "copper": 0, "wave": 1},
+                {"t": 480.0, "enemy_hp": 1000, "enemy_base_hp": 300000, "drills": 4, "smelters": 1, "factories": 1, "reconstructors": 0, "power_gen": 89, "units": 8, "heavy": 0, "silicon": 700, "graphite": 0, "titanium": 0, "lead": 0, "copper": 0, "wave": 3},
+            ]
+            rep_a = write_match("m-inc-A", "A", samples_a)
+            rep_b = write_match("m-inc-B", "B", samples_b)
+            r1, parent = store.begin("standard")
+            cand1 = store.version({"build.sh": "true\n", "player.py": "# prev\n"})
+            mean_inc = round((rep_a["progress"] + rep_b["progress"]) / 2, 3)
+            store.stage(r1, cand1, {})
+            store.finish(r1, "rejected", {
+                "training": {
+                    "incumbent": {"games": 2, "wins": 0, "losses": 0, "mean_progress": mean_inc},
+                    "candidate": {"games": 2, "wins": 0, "losses": 0, "mean_progress": mean_inc},
+                    "matches": (["m-inc-A", "m-inc-B"], ["m-inc-A", "m-inc-B"]),
+                },
+            })
+
+            r2, _ = store.begin("standard")
+            state = {"files": dict(store.files(parent))}
+            seen = []
+
+            class FakeWorker:
+                def __init__(self, files, **kw):
+                    pass
+                def __enter__(self):
+                    return self
+                def __exit__(self, *exc):
+                    pass
+                def snapshot(self):
+                    return dict(state["files"])
+                def build(self):
+                    pass
+
+            def tc(cid, name, args):
+                return {"tool_calls": [{"id": cid, "function": {"name": name, "arguments": json.dumps(args)}}]}
+
+            calls = iter([
+                # 1. game_spec must NOT duplicate its 'note' into warning.
+                tc("c1", "game_spec", {"query": "ground-factory"}),
+                # 2-3. Candidate at 150s on A matching incumbent 3.0 (no factories/units yet): NO false regression warning!
+                tc("c2", "write", {"path": "player.py", "content": "# v1\n"}),
+                tc("c3", "practice", {"arena": "A", "seconds": 150}),
+                # 4-5. Candidate at 180s on B unlocking enemy_base_damage but dropping units 5->2 (7.444 vs 8.096): time-matched drop warning!
+                tc("c4", "write", {"path": "player.py", "content": "# v2-trickle\n"}),
+                tc("c5", "practice", {"arena": "B", "seconds": 180}),
+                # 6. Submitting v2-trickle (below time-matched incumbent across practiced arenas) -> refused premature submit!
+                tc("c6", "submit", {"hypothesis": "h", "change": "c", "expected": "e"}),
+                # 7-10. Candidate beating time-matched incumbent on BOTH A and B without new binary milestone (higher units) -> no zero-gain nag, clean submit!
+                tc("c7", "write", {"path": "player.py", "content": "# v3-faster\n"}),
+                tc("c8", "practice", {"arena": "A", "seconds": 200}),
+                tc("c9", "practice", {"arena": "B", "seconds": 180}),
+                tc("c10", "submit", {"hypothesis": "h", "change": "c", "expected": "e"}),
+            ])
+            replies = iter([
+                # c3: A 150s matching incumbent 3.0
+                {"report": {"outcome": "timeout", "progress": 3.0, "gains": {"drills": 8, "smelters": 1, "power_gen": 29, "silicon": 1}, "requests": {"self": 100, "build": 50}, "accepted_actions": 50}},
+                # c5: B 180s unlocking enemy_base_damage, peak units=2 -> 7.444 vs incumbent 8.096 at 180s
+                {"report": {"outcome": "timeout", "progress": 7.444, "enemy_base_damage": 0.0064, "gains": {"drills": 4, "smelters": 1, "factories": 1, "power_gen": 89, "units": 2}, "requests": {"self": 100, "build": 50}, "accepted_actions": 50}},
+                # c8: A 200s faster units=4 -> 8.882 vs incumbent 8.283 at 200s
+                {"report": {"outcome": "timeout", "progress": 8.882, "gains": {"drills": 8, "smelters": 1, "factories": 1, "power_gen": 29, "silicon": 20, "units": 4}, "requests": {"self": 100, "build": 50}, "accepted_actions": 50}},
+                # c9: B 180s faster units=7 -> 8.432 vs incumbent 8.096 at 180s
+                {"report": {"outcome": "timeout", "progress": 8.432, "gains": {"drills": 4, "smelters": 1, "factories": 1, "power_gen": 89, "units": 7}, "requests": {"self": 100, "build": 50}, "accepted_actions": 50}},
+            ])
+
+            class FakeModel:
+                def completion(self, messages, tools=None):
+                    seen.append([dict(m) for m in messages])
+                    return next(calls)
+
+            def fake_ws(dev, call):
+                state["files"][call["path"]] = call["content"]
+                return "saved " + call["path"]
+
+            def fake_practice(dev, model, arena, duration, practices, st):
+                ver = st.version(dev.snapshot())
+                practices.append("p-" + ver[:6])
+                return {"version": ver, **next(replies)}
+
+            with patch("lab.training.Worker", FakeWorker), patch("lab.training.workspace_call", fake_ws), \
+                 patch("lab.training.practice", fake_practice), redirect_stdout(io.StringIO()):
+                files, _ = develop(store, FakeModel(), r2, "standard", parent, "ctx", max_steps=20)
+
+            self.assertEqual(files["player.py"], "# v3-faster\n")
+            fb_spec = json.loads(seen[1][-1]["content"])
+            self.assertNotIn("warning", fb_spec)
+            fb_a150 = json.loads(seen[3][-1]["content"])
+            self.assertEqual(fb_a150["result"]["baseline_delta"]["incumbent_at_practice_seconds"], 3.0)
+            self.assertEqual(fb_a150["result"]["baseline_delta"]["incumbent_not_seen_at_practice_seconds"], [])
+            self.assertNotIn("warning", fb_a150)
+            fb_b180 = json.loads(seen[5][-1]["content"])
+            self.assertIn("despite unlocking ['enemy_base_damage']", fb_b180.get("warning", ""))
+            self.assertIn("peak alive units", fb_b180.get("warning", ""))
+            fb_sub = json.loads(seen[6][-1]["content"])
+            self.assertIn("refused premature submit", fb_sub["result"]["error"])
+            self.assertIn("below time-matched incumbent", fb_sub["result"]["error"])
+            fb_a200 = json.loads(seen[8][-1]["content"])
+            fb_b180_fast = json.loads(seen[9][-1]["content"])
+            self.assertNotIn("warning", fb_a200)
+            self.assertNotIn("warning", fb_b180_fast)
+
+    def test_restore_champion_clears_fallback_and_unchanged_tree_never_falls_back(self):
+        with tempfile.TemporaryDirectory() as temp, patch("lab.state.DATA", Path(temp)), patch("lab.training.DATA", Path(temp)):
+            store = Store()
+            self.addCleanup(store.db.close)
+            r1, parent = store.begin("standard")
+            parent_files = dict(store.files(parent))
+            state = {"files": dict(parent_files)}
+
+            class FakeWorker:
+                def __init__(self, files, **kw):
+                    pass
+                def __enter__(self):
+                    return self
+                def __exit__(self, *exc):
+                    pass
+                def snapshot(self):
+                    return dict(state["files"])
+                def build(self):
+                    pass
+
+            def tc(cid, name, args):
+                return {"tool_calls": [{"id": cid, "function": {"name": name, "arguments": json.dumps(args)}}]}
+
+            calls = iter([
+                tc("c1", "write", {"path": "player.py", "content": "# discarded-branch\n"}),
+                tc("c2", "practice", {"arena": "A", "seconds": 150}),
+                tc("c3", "restore_champion", {}),
+            ])
+
+            class FakeModel:
+                def completion(self, messages, tools=None):
+                    return next(calls)
+
+            def fake_ws(dev, call):
+                state["files"][call["path"]] = call["content"]
+                return "saved " + call["path"]
+
+            def fake_restore(dev, pfiles, path=None):
+                state["files"] = dict(pfiles)
+                return f"restored workspace ({len(pfiles)} files) to incumbent champion"
+
+            def fake_practice(dev, model, arena, duration, practices, st):
+                ver = st.version(dev.snapshot())
+                practices.append("p-" + ver[:6])
+                return {"version": ver, "report": {"outcome": "timeout", "progress": 3.0, "gains": {"drills": 8}, "requests": {"self": 50, "build": 10}, "accepted_actions": 10}}
+
+            with patch("lab.training.Worker", FakeWorker), patch("lab.training.workspace_call", fake_ws), \
+                 patch("lab.training.restore_champion_files", fake_restore), \
+                 patch("lab.training.practice", fake_practice), redirect_stdout(io.StringIO()):
+                with self.assertRaises(CandidateError) as ctx:
+                    develop(store, FakeModel(), r1, "standard", parent, "ctx", max_steps=3)
+            self.assertIn("source unchanged", str(ctx.exception))
+
+    def test_unverified_and_single_arena_submit_guards_and_pacing_nudge(self):
+        with tempfile.TemporaryDirectory() as temp, patch("lab.state.DATA", Path(temp)), patch("lab.training.DATA", Path(temp)):
+            store = Store()
+            self.addCleanup(store.db.close)
+            r1, parent = store.begin("standard")
+            state = {"files": dict(store.files(parent))}
+            seen = []
+
+            class FakeWorker:
+                def __init__(self, files, **kw):
+                    pass
+                def __enter__(self):
+                    return self
+                def __exit__(self, *exc):
+                    pass
+                def snapshot(self):
+                    return dict(state["files"])
+                def build(self):
+                    pass
+
+            def tc(cid, name, args):
+                return {"tool_calls": [{"id": cid, "function": {"name": name, "arguments": json.dumps(args)}}]}
+
+            calls = iter([
+                # 1. Edit without practicing, try submit -> refused unverified submit.
+                tc("c1", "write", {"path": "player.py", "content": "# mod-ab\n"}),
+                tc("c2", "submit", {"hypothesis": "h", "change": "c", "expected": "e"}),
+                # 3. Practice A only (steps_left becomes 10 -> triggers cross-arena pacing nudge!).
+                tc("c3", "practice", {"arena": "A", "seconds": 150}),
+                # 4. Try submit with only A practiced -> refused single-arena submit!
+                tc("c4", "submit", {"hypothesis": "h", "change": "c", "expected": "e"}),
+                # 5-6. Practice B, then submit succeeds cleanly.
+                tc("c5", "practice", {"arena": "B", "seconds": 150}),
+                tc("c6", "submit", {"hypothesis": "h", "change": "c", "expected": "e"}),
+            ])
+
+            class FakeModel:
+                def completion(self, messages, tools=None):
+                    seen.append([dict(m) for m in messages])
+                    return next(calls)
+
+            def fake_ws(dev, call):
+                state["files"][call["path"]] = call["content"]
+                return "saved " + call["path"]
+
+            def fake_practice(dev, model, arena, duration, practices, st):
+                ver = st.version(dev.snapshot())
+                practices.append("p-" + ver[:6])
+                return {"version": ver, "report": {"outcome": "timeout", "progress": 4.0, "gains": {"drills": 4}, "requests": {"self": 50, "build": 10}, "accepted_actions": 10}}
+
+            with patch("lab.training.Worker", FakeWorker), patch("lab.training.workspace_call", fake_ws), \
+                 patch("lab.training.practice", fake_practice), redirect_stdout(io.StringIO()):
+                files, _ = develop(store, FakeModel(), r1, "standard", parent, "ctx", max_steps=13)
+
+            self.assertEqual(files["player.py"], "# mod-ab\n")
+            fb_unverified = json.loads(seen[2][-1]["content"])
+            self.assertIn("refused unverified submit", fb_unverified["result"]["error"])
+            fb_prac_a = json.loads(seen[3][-1]["content"])
+            self.assertIn("only been practiced on ['A']", fb_prac_a.get("warning", ""))
+            fb_single = json.loads(seen[4][-1]["content"])
+            self.assertIn("refused single-arena submit", fb_single["result"]["error"])
+            self.assertIn("['B']", fb_single["result"]["error"])
+
+    def test_shell_no_edit_and_shell_error_streak_guards(self):
+        with tempfile.TemporaryDirectory() as temp, patch("lab.state.DATA", Path(temp)), patch("lab.training.DATA", Path(temp)):
+            store = Store()
+            self.addCleanup(store.db.close)
+            r1, parent = store.begin("standard")
+            state = {"files": dict(store.files(parent))}
+            seen = []
+
+            class FakeWorker:
+                def __init__(self, files, **kw):
+                    pass
+                def __enter__(self):
+                    return self
+                def __exit__(self, *exc):
+                    pass
+                def snapshot(self):
+                    return dict(state["files"])
+                def build(self):
+                    pass
+
+            def tc(cid, name, args):
+                return {"tool_calls": [{"id": cid, "function": {"name": name, "arguments": json.dumps(args)}}]}
+
+            # 16 distinct non-editing shell commands -> warn at 8 & 12, then block at 17..22 -> early abort at 6 blocks!
+            shell_cmds = [tc(f"s{k}", "shell", {"command": f"echo query_{chr(97 + k % 26)}_{'x' * (k % 5)}"}) for k in range(25)]
+            calls = iter(shell_cmds)
+
+            class FakeModel:
+                def completion(self, messages, tools=None):
+                    seen.append([dict(m) for m in messages])
+                    return next(calls)
+
+            def fake_ws(dev, call):
+                return "ok\n"
+
+            with patch("lab.training.Worker", FakeWorker), patch("lab.training.workspace_call", fake_ws), \
+                 redirect_stdout(io.StringIO()):
+                with self.assertRaises(CandidateError) as ctx:
+                    develop(store, FakeModel(), r1, "standard", parent, "ctx", max_steps=30)
+            self.assertIn("development aborted", str(ctx.exception))
+            self.assertEqual(len(seen), 22)
+            fb8 = json.loads(seen[8][-1]["content"])
+            self.assertIn("8 consecutive shell calls without modifying code", fb8.get("warning", ""))
+            fb12 = json.loads(seen[12][-1]["content"])
+            self.assertIn("12 consecutive shell calls without modifying code", fb12.get("warning", ""))
+            fb17 = json.loads(seen[17][-1]["content"])
+            self.assertIn("blocked prolonged shell-only loop", fb17["result"]["error"])
+
+            # Case 2: 6 consecutive failing distinct shell commands -> warn at 4 & 5, block at 7;
+            # also verify editing via shell at step 8 resets shell_no_edit_streak.
+            r2, _ = store.begin("standard")
+            state2 = {"files": dict(store.files(parent))}
+            seen2 = []
+            calls2 = iter(
+                [tc(f"e{k}", "shell", {"command": f"bad_cmd_{chr(97 + k)}"}) for k in range(7)]
+                + [tc("r1", "read", {"path": "player.py"})]
+                + [tc(f"m{k}", "shell", {"command": f"inspect_{chr(97 + k)}"}) for k in range(7)]
+                + [tc("m7", "shell", {"command": "MODIFY_VIA_SHELL"})]
+                + [tc("m8", "shell", {"command": "inspect_after_modify"})]
+            )
+
+            class FakeWorker2(FakeWorker):
+                def snapshot(self):
+                    return dict(state2["files"])
+
+            class FakeModel2:
+                def completion(self, messages, tools=None):
+                    seen2.append([dict(m) for m in messages])
+                    return next(calls2)
+
+            def fake_ws2(dev, call):
+                if call["tool"] == "read":
+                    return "# code\n"
+                if call["command"].startswith("bad_cmd_"):
+                    raise CandidateError("exit 1: boom")
+                if call["command"] == "MODIFY_VIA_SHELL":
+                    state2["files"]["player.py"] = "# edited via shell\n"
+                    return "modified\n"
+                return "ok\n"
+
+            with patch("lab.training.Worker", FakeWorker2), patch("lab.training.workspace_call", fake_ws2), \
+                 redirect_stdout(io.StringIO()):
+                files2, _ = develop(store, FakeModel2(), r2, "standard", parent, "ctx", max_steps=17)
+
+            self.assertEqual(files2["player.py"], "# edited via shell\n")
+            fb_e4 = json.loads(seen2[4][-1]["content"])
+            self.assertIn("4 consecutive shell commands failed", fb_e4.get("warning", ""))
+            fb_e7 = json.loads(seen2[7][-1]["content"])
+            self.assertIn("blocked repeated failing shell commands", fb_e7["result"]["error"])
+            # m7 modified /work via shell so m7 did NOT emit the 8-shell no-edit warning!
+            fb_m7 = json.loads(seen2[16][-1]["content"])
+            self.assertNotIn("consecutive shell calls without modifying code", fb_m7.get("warning", ""))
+
+    def test_cli_sigusr1_graceful_stop_after_round(self):
+        import lab.cli as cli_mod
+        rounds_run = []
+
+        def fake_round_once(store, model, profile, steps, jobs=1):
+            rounds_run.append(profile)
+            cli_mod._STOP_AFTER_ROUND = True
+            return "rejected"
+
+        with tempfile.TemporaryDirectory() as temp, patch("lab.state.DATA", Path(temp)), \
+             patch("lab.cli.DATA", Path(temp)), patch("lab.cli.Model", return_value=Mock()), \
+             patch("lab.cli.cleanup"), patch("lab.cli.round_once", side_effect=fake_round_once), \
+             patch("sys.argv", ["labctl", "train", "--profile", "standard", "--forever", "--steps", "10"]), \
+             redirect_stdout(io.StringIO()) as buf:
+            cli_mod._STOP_AFTER_ROUND = False
+            cli_mod.main()
+            cli_mod._STOP_AFTER_ROUND = False
+
+        self.assertEqual(rounds_run, ["standard"])
+        self.assertIn("Stopping cleanly after completed round", buf.getvalue())

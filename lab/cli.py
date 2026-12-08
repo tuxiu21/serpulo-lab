@@ -181,6 +181,9 @@ def main():
         count = 0
         consecutive_errors = 0
         while args.forever or count < args.rounds:
+            if _STOP_AFTER_ROUND:
+                print("Stopping cleanly after completed round (SIGUSR1).", flush=True)
+                break
             count += 1
             try:
                 cleanup()
@@ -193,13 +196,27 @@ def main():
                 wait = min(300, 30 * consecutive_errors)
                 print(f"Controller problem ({type(exc).__name__}): {exc}. Retrying from the committed champion in {wait}s.", flush=True)
                 traceback.print_exc(file=sys.stderr)
+                if _STOP_AFTER_ROUND:
+                    print("Stopping cleanly after round error (SIGUSR1).", flush=True)
+                    break
                 time.sleep(wait)
 
 
+_STOP_AFTER_ROUND = False
+
+
 def entrypoint():
+    global _STOP_AFTER_ROUND
+    _STOP_AFTER_ROUND = False
     def stop(signum, frame):
         raise KeyboardInterrupt()
+    def drain(signum, frame):
+        global _STOP_AFTER_ROUND
+        _STOP_AFTER_ROUND = True
+        print("Received SIGUSR1; will stop cleanly after the current round finishes.", flush=True)
     signal.signal(signal.SIGTERM, stop)
+    if hasattr(signal, "SIGUSR1"):
+        signal.signal(signal.SIGUSR1, drain)
     try:
         main()
     except KeyboardInterrupt:
