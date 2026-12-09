@@ -2474,3 +2474,409 @@ class RegressionGuardAndRestoreTests(unittest.TestCase):
                  patch("lab.training.practice", fake_prac_rec), redirect_stdout(io.StringIO()):
                 rec_files, _ = develop(store, FakeModelRec(), r_rec, "standard", parent, "ctx", max_steps=10)
             self.assertEqual(rec_files["player.py"], "# v-recovered\n")
+
+    def test_server_kick_classified_as_candidate_error_not_infrastructure_interrupt(self):
+        # 1. Arena.sample parses vanilla server kick lines into kick_reason.
+        arena = Arena("A", Path("/tmp"))
+        sample_payload = json.dumps({
+            "team": 1, "players": 0, "admins": 0, "strict": True, "attack": True,
+            "wave": 1, "own_hp": 3500, "enemy_hp": 4600, "enemy_base_hp": 134175,
+        })
+        lines = iter([
+            "[12-09-2026 21:10:15] [I] Kicking connection 127.0.0.1 / Y73/waVWD6wAAAAAACl0zw==; Reason: You are interacting with too many blocks.",
+            "[12-09-2026 21:10:15] [I] LabPlayer has disconnected. [Y73/waVWD6wAAAAAACl0zw==] (disappeared)",
+            f"[12-09-2026 21:10:17] [I] {arena.marker}DATA {sample_payload}",
+        ])
+        fake_server = Mock()
+        fake_server.line.side_effect = lambda timeout: next(lines, None)
+        arena.server = fake_server
+        snap = arena.sample()
+        self.assertEqual(snap["players"], 0)
+        self.assertEqual(arena.kick_reason, "You are interacting with too many blocks.")
+
+        # 2. play() converts server-kicked disconnect into CandidateMatchError (outcome=invalid),
+        #    while a disconnect without a kick reason stays LabError (outcome=interrupted).
+        for kicked in (True, False):
+            with self.subTest(kicked=kicked), tempfile.TemporaryDirectory() as temp, patch("lab.arena.DATA", Path(temp)):
+                base_snap = {
+                    "team": 1, "players": 1, "admins": 0, "strict": True, "attack": True,
+                    "wave": 1, "own_hp": 3500, "enemy_hp": 4600, "enemy_base_hp": 134175,
+                }
+                snaps = iter([base_snap, {**base_snap, "players": 0}])
+
+                class FakeArena:
+                    def __init__(self, alias, directory):
+                        self.name = "fake-arena"
+                        self.winner = None
+                        self.kick_reason = None
+                    def __enter__(self):
+                        return self
+                    def __exit__(self, *exc):
+                        pass
+                    def sample(self):
+                        s = next(snaps)
+                        if s["players"] == 0 and kicked:
+                            self.kick_reason = "You are interacting with too many blocks."
+                        return s
+                    def drain_kick(self, timeout=0.05):
+                        return self.kick_reason
+
+                class FakePolicy:
+                    def __init__(self, worker, broker, stderr):
+                        pass
+                    def close(self):
+                        pass
+                    def step(self, wait, deadline):
+                        return None
+
+                @contextlib.contextmanager
+                def fake_built(files):
+                    yield Mock()
+
+                files = {"build.sh": "true\n", "player.py": "pass\n"}
+                with patch("lab.arena.Arena", FakeArena), patch("lab.arena.Policy", FakePolicy), \
+                     patch("lab.arena.built_player", fake_built):
+                    if kicked:
+                        with self.assertRaises(CandidateMatchError) as ctx:
+                            play(files, "A", 1, "practice")
+                        self.assertIn("ordinary player kicked by server: You are interacting with too many blocks.", str(ctx.exception))
+                        rep = json.loads((Path(temp) / "matches" / ctx.exception.match_id / "result.json").read_text())
+                        self.assertEqual(rep["outcome"], "invalid")
+                    else:
+                        with self.assertRaises(LabError) as ctx:
+                            play(files, "A", 1, "practice")
+                        self.assertNotIsInstance(ctx.exception, CandidateError)
+                        self.assertIn("ordinary player disconnected before a server verdict", str(ctx.exception))
+
+        # 3. develop() survives a server-kick practice error and emits a throttling warning instead of aborting.
+        with tempfile.TemporaryDirectory() as temp, patch("lab.state.DATA", Path(temp)), patch("lab.training.DATA", Path(temp)):
+            store = Store()
+            self.addCleanup(store.db.close)
+            r1, parent = store.begin("standard")
+            cur_state = {"files": dict(store.files(parent))}
+            seen = []
+
+            class FakeWorker:
+                def __init__(self, files, **kw):
+                    pass
+                def __enter__(self):
+                    return self
+                def __exit__(self, *exc):
+                    pass
+                def snapshot(self):
+                    return dict(cur_state["files"])
+                def build(self):
+                    pass
+
+            def tc(cid, name, args):
+                return {"tool_calls": [{"id": cid, "function": {"name": name, "arguments": json.dumps(args)}}]}
+
+            calls = iter([
+                tc("k1", "write", {"path": "player.py", "content": "# spam-config\n"}),
+                tc("k2", "practice", {"arena": "A", "seconds": 240}),
+                tc("k3", "write", {"path": "player.py", "content": "# fixed-config\n"}),
+                tc("k4", "practice", {"arena": "A", "seconds": 240}),
+                tc("k5", "submit", {"hypothesis": "h", "change": "c", "expected": "e"}),
+                tc("k6", "submit", {"hypothesis": "h", "change": "c", "expected": "e"}),
+            ])
+            replies = iter([
+                {"report": {"error": "ordinary player kicked by server: You are interacting with too many blocks."}},
+                {"report": {"outcome": "timeout", "progress": 8.0, "gains": {"units": 3}, "requests": {"self": 100, "build": 50}, "accepted_actions": 50}},
+            ])
+
+            class FakeModel:
+                def completion(self, messages, tools=None):
+                    seen.append([dict(m) for m in messages])
+                    return next(calls)
+
+            def fake_ws(dev, call):
+                cur_state["files"][call["path"]] = call["content"]
+                return "saved " + call["path"]
+
+            def fake_prac(dev, model, arena, duration, practices, st):
+                ver = st.version(dev.snapshot())
+                practices.append("p-" + ver[:6])
+                return {"version": ver, **next(replies)}
+
+            with patch("lab.training.Worker", FakeWorker), patch("lab.training.workspace_call", fake_ws), \
+                 patch("lab.training.practice", fake_prac), redirect_stdout(io.StringIO()):
+                out_files, _ = develop(store, FakeModel(), r1, "standard", parent, "ctx", max_steps=6)
+            self.assertEqual(out_files["player.py"], "# fixed-config\n")
+            fb_kick = json.loads(seen[2][-1]["content"])
+            self.assertIn("kicked by server", fb_kick["result"]["report"]["error"])
+            self.assertIn("throttle repeated", fb_kick.get("warning", ""))
+
+    def test_paired_confirmation_blocks_noisy_promotions_and_confirms_real_gains(self):
+        # Scenario A (R119 pattern): Batch 1 candidate wins +0.16 via inc B collapse (3.5) despite A drop ->
+        # confirmation runs, Batch 2 incumbent wins -> rejected without validation!
+        with tempfile.TemporaryDirectory() as temp, patch("lab.state.DATA", Path(temp)):
+            store = Store()
+            self.addCleanup(store.db.close)
+            files = {"player.py": "# noisy-r119\n", "build.sh": "true\n"}
+            cand = source_id(files)
+            scores = {
+                ("A", False): iter([8.621, 8.621, 8.621, 8.621]),
+                ("A", True): iter([4.0, 7.811, 7.811, 7.811]),
+                ("B", False): iter([8.57, 3.5, 8.57, 9.07]),
+                ("B", True): iter([9.07, 9.07, 9.07, 9.07]),
+            }
+            games = []
+
+            def referee(source, arena, seconds, purpose, model):
+                if purpose == "initial-practice":
+                    return dict(result(arena, progress=1.0), id="init", seconds=seconds, purpose=purpose)
+                is_cand = source_id(source) == cand
+                prog = next(scores[(arena, is_cand)])
+                games.append((arena, purpose, is_cand, prog))
+                return dict(result(arena, progress=prog), id=f"g{len(games)}", seconds=seconds, purpose=purpose)
+
+            model = Mock(model="unit-test", calls=0, input_tokens=0, output_tokens=0)
+            with patch("lab.training.develop", return_value=(files, {})), patch("lab.training.play", referee), \
+                 redirect_stdout(io.StringIO()):
+                status = round_once(store, model, "standard", 1)
+            self.assertEqual(status, "rejected")
+            self.assertEqual(store.champion("standard"), store.seed)
+            self.assertEqual(sum(1 for _, p, _, _ in games if p == "comparison"), 16)
+            self.assertEqual(sum(1 for _, p, _, _ in games if p == "validation"), 0)
+            latest = store.history("standard", 1)[0]
+            self.assertFalse(latest["detail"]["training"]["confirmed"])
+            self.assertIn("paired confirmation", latest["detail"]["reason"])
+
+        # Scenario B (R121/R126 pattern): +0.125 wobble in Batch 1, exact tie in Batch 2 -> rejected!
+        with tempfile.TemporaryDirectory() as temp, patch("lab.state.DATA", Path(temp)):
+            store = Store()
+            self.addCleanup(store.db.close)
+            files = {"player.py": "# wobble\n", "build.sh": "true\n"}
+            cand = source_id(files)
+            scores = {
+                ("A", False): iter([7.811, 7.811, 7.811, 7.811]),
+                ("A", True): iter([7.811, 7.811, 7.811, 7.811]),
+                ("B", False): iter([8.57, 9.07, 9.07, 9.07]),
+                ("B", True): iter([9.07, 9.07, 9.07, 9.07]),
+            }
+            games = []
+
+            def referee_wobble(source, arena, seconds, purpose, model):
+                if purpose == "initial-practice":
+                    return dict(result(arena, progress=1.0), id="init", seconds=seconds, purpose=purpose)
+                is_cand = source_id(source) == cand
+                prog = next(scores[(arena, is_cand)])
+                games.append((arena, purpose))
+                return dict(result(arena, progress=prog), id=f"w{len(games)}", seconds=seconds, purpose=purpose)
+
+            model = Mock(model="unit-test", calls=0, input_tokens=0, output_tokens=0)
+            with patch("lab.training.develop", return_value=(files, {})), patch("lab.training.play", referee_wobble), \
+                 redirect_stdout(io.StringIO()):
+                status = round_once(store, model, "standard", 1)
+            self.assertEqual(status, "rejected")
+            self.assertEqual(sum(1 for _, p in games if p == "comparison"), 16)
+            self.assertEqual(sum(1 for _, p in games if p == "validation"), 0)
+
+        # Scenario C (R118 pattern): Incumbent has 1 fluke collapse in Batch 1, but candidate truly beats it in Batch 2 too -> promoted!
+        with tempfile.TemporaryDirectory() as temp, patch("lab.state.DATA", Path(temp)):
+            store = Store()
+            self.addCleanup(store.db.close)
+            files = {"player.py": "# real-r118\n", "build.sh": "true\n"}
+            cand = source_id(files)
+            scores = {
+                ("A", False): iter([8.621, 8.621, 8.621, 8.621]),
+                ("A", True): iter([8.621, 8.621, 8.621, 8.621]),
+                ("B", False): iter([3.0, 7.285, 7.285, 7.285]),
+                ("B", True): iter([8.57, 9.07, 8.57, 9.07]),
+                ("V", False): iter([0.5, 0.5]),
+                ("V", True): iter([0.5, 0.5]),
+            }
+            games = []
+
+            def referee_real(source, arena, seconds, purpose, model):
+                if purpose == "initial-practice":
+                    return dict(result(arena, progress=1.0), id="init", seconds=seconds, purpose=purpose)
+                is_cand = source_id(source) == cand
+                prog = next(scores[(arena, is_cand)])
+                games.append((arena, purpose))
+                return dict(result(arena, progress=prog), id=f"r{len(games)}", seconds=seconds, purpose=purpose)
+
+            model = Mock(model="unit-test", calls=0, input_tokens=0, output_tokens=0)
+            with patch("lab.training.develop", return_value=(files, {})), patch("lab.training.play", referee_real), \
+                 redirect_stdout(io.StringIO()):
+                status = round_once(store, model, "standard", 1)
+            self.assertEqual(status, "promoted")
+            self.assertEqual(store.champion("standard"), cand)
+            self.assertEqual(sum(1 for _, p in games if p == "comparison"), 16)
+            self.assertEqual(sum(1 for _, p in games if p == "validation"), 4)
+            latest = store.history("standard", 1)[0]
+            self.assertTrue(latest["detail"]["training"]["confirmed"])
+
+        # Scenario D (Severe per-arena tradeoff without breakthrough): Candidate drops A by -0.81 even in Batch 2 while gaining +1.2 on B (net +0.195 < 2.0) -> rejected!
+        with tempfile.TemporaryDirectory() as temp, patch("lab.state.DATA", Path(temp)):
+            store = Store()
+            self.addCleanup(store.db.close)
+            files = {"player.py": "# tradeoff-bad\n", "build.sh": "true\n"}
+            cand = source_id(files)
+            scores = {
+                ("A", False): iter([8.621, 8.621, 8.621, 8.621]),
+                ("A", True): iter([7.811, 7.811, 7.811, 7.811]),
+                ("B", False): iter([7.8, 7.8, 7.8, 7.8]),
+                ("B", True): iter([9.0, 9.0, 9.0, 9.0]),
+            }
+            games = []
+
+            def referee_tradeoff(source, arena, seconds, purpose, model):
+                if purpose == "initial-practice":
+                    return dict(result(arena, progress=1.0), id="init", seconds=seconds, purpose=purpose)
+                is_cand = source_id(source) == cand
+                prog = next(scores[(arena, is_cand)])
+                games.append((arena, purpose))
+                return dict(result(arena, progress=prog), id=f"t{len(games)}", seconds=seconds, purpose=purpose)
+
+            model = Mock(model="unit-test", calls=0, input_tokens=0, output_tokens=0)
+            with patch("lab.training.develop", return_value=(files, {})), patch("lab.training.play", referee_tradeoff), \
+                 redirect_stdout(io.StringIO()):
+                status = round_once(store, model, "standard", 1)
+            self.assertEqual(status, "rejected")
+            latest = store.history("standard", 1)[0]
+            self.assertIn("regressed on an evaluation arena", latest["detail"]["reason"])
+
+    def test_inconclusive_early_fallback_excluded_final_step_below_t_blocked_and_80kb_budget(self):
+        from lab.training import initial_workspace_summary
+
+        # 1. 70 kB modular champion (exceeding old 64 kB cap, e.g. R126 65.2 kB) fits completely inline.
+        big_files = {
+            "build.sh": "true\n",
+            "player.py": "a" * 15000,
+            "tools/__init__.py": "",
+            "tools/combat.py": "b" * 8000,
+            "tools/economy.py": "c" * 6000,
+            "tools/feed.py": "d" * 21000,
+            "tools/power.py": "e" * 5000,
+            "tools/production.py": "f" * 6000,
+            "tools/scan.py": "g" * 6000,
+            "tools/state.py": "h" * 3000,
+        }
+        _, inline = initial_workspace_summary(big_files)
+        self.assertEqual(set(inline.keys()), set(big_files.keys()))
+
+        # 2. R124 pattern: 150s practice matching early incumbent 3.0 (before factories/units at 200s -> 7.811)
+        #    must NOT be chosen as a fallback snapshot when later 240s practices regress!
+        with tempfile.TemporaryDirectory() as temp, patch("lab.state.DATA", Path(temp)), patch("lab.training.DATA", Path(temp)):
+            store = Store()
+            self.addCleanup(store.db.close)
+            matches_dir = Path(temp) / "matches"
+
+            def write_match(mid, arena, samples):
+                d = matches_dir / mid
+                d.mkdir(parents=True, exist_ok=True)
+                rep = summarize(samples, "timeout")
+                (d / "samples.json").write_text(json.dumps(samples))
+                (d / "result.json").write_text(json.dumps({
+                    "arena": arena, "purpose": "comparison", "wave": 1, "duration": samples[-1]["t"],
+                    "requests": {"self": 100, "build": 50}, "accepted_actions": 50, "action_errors": [],
+                    **rep,
+                }))
+                return rep
+
+            base0 = {"t": 0.0, "enemy_hp": 1000, "enemy_base_hp": 300000, "drills": 0, "smelters": 0, "factories": 0, "reconstructors": 0, "power_gen": 0, "units": 0, "heavy": 0, "silicon": 0, "graphite": 0, "titanium": 0, "lead": 0, "copper": 0, "wave": 1}
+            inc_a_s = [
+                base0,
+                {**base0, "t": 150.0, "drills": 8, "smelters": 1, "power_gen": 29, "silicon": 50},  # 3.0
+                {**base0, "t": 200.0, "drills": 8, "smelters": 1, "factories": 1, "power_gen": 29, "silicon": 160, "units": 3},  # 8.621
+                {**base0, "t": 480.0, "drills": 8, "smelters": 1, "factories": 1, "power_gen": 29, "silicon": 160, "units": 3},
+            ]
+            inc_b_s = [
+                base0,
+                {**base0, "t": 240.0, "drills": 4, "smelters": 1, "factories": 1, "power_gen": 89, "units": 7, "graphite": 20},
+                {**base0, "t": 480.0, "drills": 4, "smelters": 1, "factories": 1, "power_gen": 89, "units": 7, "graphite": 20},
+            ]
+            r0, parent = store.begin("standard")
+            c0 = store.version({"build.sh": "true\n", "player.py": "# prev\n"})
+            ra = write_match("m-a", "A", inc_a_s)
+            rb = write_match("m-b", "B", inc_b_s)
+            store.stage(r0, c0, {})
+            store.finish(r0, "rejected", {
+                "training": {
+                    "incumbent": {"games": 2, "wins": 0, "losses": 0, "mean_progress": round((ra["progress"] + rb["progress"]) / 2, 3)},
+                    "candidate": {"games": 2, "wins": 0, "losses": 0, "mean_progress": round((ra["progress"] + rb["progress"]) / 2, 3)},
+                    "matches": (["m-a", "m-b"], ["m-a", "m-b"]),
+                },
+            })
+
+            class FakeWorker:
+                def __init__(self, files, **kw):
+                    pass
+                def __enter__(self):
+                    return self
+                def __exit__(self, *exc):
+                    pass
+                def snapshot(self):
+                    return dict(cur_state["files"])
+                def build(self):
+                    pass
+
+            def tc(cid, name, args):
+                return {"tool_calls": [{"id": cid, "function": {"name": name, "arguments": json.dumps(args)}}]}
+
+            r1, _ = store.begin("standard")
+            cur_state = {"files": dict(store.files(parent))}
+            calls_r124 = iter([
+                tc("a1", "write", {"path": "player.py", "content": "# early-150s-stub\n"}),
+                tc("a2", "practice", {"arena": "A", "seconds": 150}),  # 3.0 vs 3.0 at 150s (inconclusive!)
+                tc("a3", "write", {"path": "player.py", "content": "# broken-240s\n"}),
+                tc("a4", "practice", {"arena": "A", "seconds": 240}),  # 3.0 vs 8.621 (hard regressed!)
+                tc("a5", "submit", {"hypothesis": "h", "change": "c", "expected": "e"}),
+            ])
+            replies_r124 = iter([
+                {"report": {"outcome": "timeout", "progress": 3.0, "gains": {"drills": 8, "smelters": 1, "power_gen": 29, "silicon": 50}, "requests": {"self": 100, "build": 50}, "accepted_actions": 50}},
+                {"report": {"outcome": "timeout", "progress": 3.0, "gains": {"drills": 8, "smelters": 1, "power_gen": 29, "silicon": 50}, "requests": {"self": 100, "build": 50}, "accepted_actions": 50}},
+            ])
+
+            class FakeModel124:
+                def completion(self, messages, tools=None):
+                    return next(calls_r124)
+
+            def fake_ws(dev, call):
+                cur_state["files"][call["path"]] = call["content"]
+                return "saved " + call["path"]
+
+            def fake_prac(dev, model, arena, duration, practices, st):
+                ver = st.version(dev.snapshot())
+                practices.append("p-" + ver[:6])
+                return {"version": ver, **next(replies_r124)}
+
+            with patch("lab.training.Worker", FakeWorker), patch("lab.training.workspace_call", fake_ws), \
+                 patch("lab.training.practice", fake_prac), redirect_stdout(io.StringIO()):
+                with self.assertRaises(CandidateError) as ctx:
+                    develop(store, FakeModel124(), r1, "standard", parent, "ctx", max_steps=5)
+            self.assertIn("working tree regressed in practice", str(ctx.exception))
+
+            # 3. R119 S47->S48 pattern: scoring below time-matched incumbent with 0 new milestones
+            #    must NOT slip through on final-step retry submit!
+            r2, _ = store.begin("standard")
+            cur_state = {"files": dict(store.files(parent))}
+            seen2 = []
+            calls_r119 = iter([
+                tc("b1", "write", {"path": "player.py", "content": "# r119-below-t\n"}),
+                tc("b2", "practice", {"arena": "A", "seconds": 240}),  # 7.811 vs 8.621 (0 new milestones)
+                tc("b3", "submit", {"hypothesis": "h", "change": "c", "expected": "e"}),  # steps_left=1 -> refused
+                tc("b4", "submit", {"hypothesis": "h", "change": "c", "expected": "e"}),  # steps_left=0 -> STILL refused!
+            ])
+            replies_r119 = iter([
+                {"report": {"outcome": "timeout", "progress": 7.811, "gains": {"drills": 8, "smelters": 1, "factories": 1, "power_gen": 29, "silicon": 160, "units": 2}, "requests": {"self": 100, "build": 50}, "accepted_actions": 50}},
+            ])
+
+            class FakeModel119:
+                def completion(self, messages, tools=None):
+                    seen2.append([dict(m) for m in messages])
+                    return next(calls_r119)
+
+            def fake_prac119(dev, model, arena, duration, practices, st):
+                ver = st.version(dev.snapshot())
+                practices.append("p-" + ver[:6])
+                return {"version": ver, **next(replies_r119)}
+
+            with patch("lab.training.Worker", FakeWorker), patch("lab.training.workspace_call", fake_ws), \
+                 patch("lab.training.practice", fake_prac119), redirect_stdout(io.StringIO()):
+                with self.assertRaises(CandidateError) as ctx2:
+                    develop(store, FakeModel119(), r2, "standard", parent, "ctx", max_steps=4)
+            self.assertIn("working tree regressed in practice", str(ctx2.exception))
+            fb_s3 = json.loads(seen2[3][-1]["content"])
+            self.assertIn("below time-matched incumbent", fb_s3["result"]["error"])

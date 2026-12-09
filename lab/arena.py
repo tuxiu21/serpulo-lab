@@ -14,6 +14,7 @@ from .events import Events, compact as json_line
 from .sandbox import DEBUG_OWNER, OWNER, Channel, Worker, docker_name, isolation, publish_game, remove, source_id
 
 ANSI = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+KICK_RE = re.compile(r"Kicking connection .*?;\s*Reason:\s*(.+)")
 _LIVE_LOCK = threading.Lock()
 _ARENA_START_LOCK = threading.Lock()
 _LIVE_MATCHES = {}
@@ -149,6 +150,7 @@ class Arena:
         self.name = docker_name("arena")
         self.marker = "SERPULO_" + uuid.uuid4().hex[:12]
         self.winner = None
+        self.kick_reason = None
         self.stack = contextlib.ExitStack()
         self.port = interactive_port
         self.bind = interactive_bind
@@ -197,6 +199,7 @@ class Arena:
     def join_player(self):
         """Attach an ordinary client to the running game, preserving the server and its players."""
         with self.bridge_lock:
+            self.kick_reason = None
             self.client_stack.close()
             log = self.client_stack.enter_context((self.directory / "client.log").open("a"))
             self.bridge = Channel(["docker", "exec", "-i", "-w", "/match/client", self.name,
@@ -222,6 +225,36 @@ class Arena:
             line = self.bridge.until(lambda s: s.startswith("PLAYER "), timeout)
         return json.loads(line[len("PLAYER "):])
 
+    def _inspect_server_line(self, line):
+        line = ANSI.sub("", line)
+        if self.marker+"WIN " in line:
+            self.winner = int(line.split(self.marker+"WIN ", 1)[1].strip())
+        match = KICK_RE.search(line)
+        if match:
+            self.kick_reason = match.group(1).strip()
+        return line
+
+    def drain_kick(self, timeout=0.05):
+        """Peek immediately available server console lines for a kick reason without blocking."""
+        server = getattr(self, "server", None)
+        if server is None:
+            return self.kick_reason
+        end = time.monotonic() + timeout
+        for _ in range(32):
+            remaining = end - time.monotonic()
+            if remaining <= 0:
+                break
+            try:
+                line = server.line(remaining)
+            except (EOFError, OSError, ValueError):
+                break
+            if line is None:
+                break
+            self._inspect_server_line(line)
+            if self.kick_reason:
+                break
+        return self.kick_reason
+
     def sample(self):
         self.server.send(f'js "{self.marker}DATA "+{SAMPLE}')
         end = time.monotonic() + 10
@@ -229,9 +262,7 @@ class Arena:
             line = self.server.line(end - time.monotonic())
             if line is None:
                 break
-            line = ANSI.sub("", line)
-            if self.marker+"WIN " in line:
-                self.winner = int(line.split(self.marker+"WIN ", 1)[1].strip())
+            line = self._inspect_server_line(line)
             if self.marker+"DATA " in line:
                 return json.loads(line.split(self.marker+"DATA ", 1)[1])
             if "Exception" in line or "Error:" in line:
@@ -450,11 +481,24 @@ def play(files, alias, seconds, purpose, model=None, abort=None):
                         outcome = "win" if arena.winner == initial["team"] else "loss"
                         break
                     if snap["players"] != 1:
+                        reason = getattr(arena, "kick_reason", None)
+                        if not reason and hasattr(arena, "drain_kick"):
+                            reason = arena.drain_kick()
+                        if reason:
+                            raise CandidateError(f"ordinary player kicked by server: {reason}")
                         raise LabError("ordinary player disconnected before a server verdict")
                     if now >= end:
                         break
                     next_sample = now + 2
-                pair = player.step(min(next_sample, end) - time.monotonic(), end)
+                try:
+                    pair = player.step(min(next_sample, end) - time.monotonic(), end)
+                except CandidateError as exc:
+                    reason = getattr(arena, "kick_reason", None)
+                    if not reason and hasattr(arena, "drain_kick"):
+                        reason = arena.drain_kick()
+                    if reason and reason not in str(exc):
+                        raise CandidateError(f"{exc} (kicked by server: {reason})") from exc
+                    raise
                 if pair is None:
                     continue
                 q, reply = pair

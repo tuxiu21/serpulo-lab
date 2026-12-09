@@ -45,7 +45,7 @@ is your generic source and strategy. No map identity, saved layouts, absolute ac
 scripts tied to a particular map. Keep stored experiment notes generic as well. Temporary per-match locations and planning offsets are allowed. You may
 read only ordinary player observations. The judge uses the stock server at normal speed.
 Evaluation and promotion:
-- The judge runs paired eval_seconds matches against the incumbent on each arena in eval_arenas (plus blind validation on standard). Promotion requires no per-arena win/loss regression and a strictly higher (wins, -losses, mean_progress).
+- The judge runs paired eval_seconds matches against the incumbent on each arena in eval_arenas (plus paired confirmation repeats on noisy/marginal standard wins, and blind validation on standard). Promotion requires no per-arena win/loss regression, no unoffset per-arena collapse, and a strictly higher (wins, -losses, mean_progress).
 - progress = 100*enemy_core_damage + 25*enemy_base_damage + peak alive units (3..6, log-scaled 1..12) + peak alive heavy (5..8, log-scaled 1..6) + binary milestones (factories 1.0, power_gen 1.0, silicon 1.0, drills 0.5, smelters 0.5, graphite 0.5). Raw ore totals (copper/lead/titanium), extra drills/buildings beyond 1, or fewer action errors alone do not raise progress unless they unlock a missing milestone, unit production, or enemy damage.
 - Check incumbent_baseline and recent_experiments first: do not repeat hypotheses that already failed or tied. Minor action_errors on the incumbent do not cap progress when the incumbent already achieves those milestones, and short practices (< eval_seconds) may not reach late milestones yet. Target a concrete gap in missing_milestones (or higher unit/damage output) that can strictly raise mean_progress, keep the incumbent's existing milestones working across all training arenas, and verify the new milestone is non-zero in practice before submitting.
 Engineering approach:
@@ -729,7 +729,7 @@ def initial_workspace_summary(parent_files):
     manifest = {name: {"lines": len(text.splitlines()), "bytes": len(text.encode())}
                 for name, text in sorted(parent_files.items())}
     inline = {}
-    budget = 64000
+    budget = 80000
     ordered = [n for n in ("build.sh", "player.py") if n in parent_files] + [
         n for n in sorted(parent_files) if n not in ("build.sh", "player.py")
     ]
@@ -844,6 +844,21 @@ def _hard_submit_regression(cur_pracs):
     return None
 
 
+def _is_early_inconclusive_practice(p):
+    """True when practice ended before incumbent's main milestones came online and showed no gain."""
+    if p.get("unlocked"):
+        return False
+    prog = float(p.get("progress") or 0.0)
+    inc_mean = p.get("incumbent_mean")
+    if inc_mean is None:
+        return False
+    inc_mean = float(inc_mean)
+    at_t = p.get("incumbent_at_t")
+    if at_t is not None:
+        return float(at_t) < inc_mean - 1.5 and prog <= float(at_t) + 0.05
+    return len(p.get("not_yet_hit") or ()) >= 2 and prog < inc_mean - 1.5
+
+
 def _best_fallback_snapshot(candidate_snapshots, version_practices, eval_arenas):
     """Select the strongest verified modified snapshot, preferring cross-arena clean versions."""
     best_files = None
@@ -856,6 +871,7 @@ def _best_fallback_snapshot(candidate_snapshots, version_practices, eval_arenas)
         by_arena = {}
         for p in pracs:
             by_arena.setdefault(p["arena"], []).append(p)
+        meaningful_clean_arenas = 0
         clean_eval_arenas = 0
         clean_total_arenas = 0
         unrecovered_regs = 0
@@ -891,13 +907,18 @@ def _best_fallback_snapshot(candidate_snapshots, version_practices, eval_arenas)
                 clean_total_arenas += 1
                 if arena in eval_set:
                     clean_eval_arenas += 1
+                if not _is_early_inconclusive_practice(latest):
+                    meaningful_clean_arenas += 1
         mean_delta = round(sum(deltas) / len(deltas), 3) if deltas else 0.0
-        if unrecovered_regs >= len(by_arena):
+        if meaningful_clean_arenas == 0 or unrecovered_regs >= len(by_arena):
             continue
         if (hard_collapsed or unrecovered_regs > 0) and mean_delta < 0:
             continue
         all_clean = 1 if unrecovered_regs == 0 else 0
-        rank = (all_clean, clean_eval_arenas, clean_total_arenas, len(unlocked_all), mean_delta, order)
+        rank = (
+            all_clean, meaningful_clean_arenas, clean_eval_arenas, clean_total_arenas,
+            len(unlocked_all), mean_delta, order,
+        )
         if best_rank is None or rank >= best_rank:
             best_rank = rank
             best_files = files
@@ -1330,6 +1351,11 @@ def develop(store, model, number, profile, parent, context, max_steps):
                                 "player.py exited 0 early; use game_spec for static vanilla catalog/block specs instead of "
                                 "overwriting player.py with throwaway probes, or keep player.py running until EOF."
                             )
+                        elif "kicked by server" in str(report.get("error", "")):
+                            practice_warnings.append(
+                                "Server kicked the ordinary player for excessive/invalid interaction rate; throttle repeated "
+                                "config/build/withdraw/deposit calls and avoid re-configuring blocks that already match the desired state."
+                            )
                 elif tool == "submit":
                     shell_no_edit_streak = 0
                     shell_error_streak = 0
@@ -1422,6 +1448,13 @@ def develop(store, model, number, profile, parent, context, max_steps):
                             raise ValueError(
                                 f"refused regressed final-step submit: source {cur_id[:10]} missed incumbent milestones {missed} "
                                 f"on arena {worst['arena']} ({worst['seconds']}s, progress {worst['progress']})"
+                            )
+                        if all_below_t and not any(p.get("unlocked") for p in cur_pracs):
+                            worst = min(cur_pracs, key=lambda p: float(p.get("progress") or 0.0) - p["incumbent_at_t"])
+                            raise ValueError(
+                                f"refused regressed final-step submit: source {cur_id[:10]} scored below time-matched incumbent "
+                                f"across practiced arenas with 0 new milestones (arena {worst['arena']} {worst['seconds']}s: "
+                                f"{worst['progress']} vs incumbent {worst['incumbent_at_t']})"
                             )
                     trace.write(json.dumps({"step": i+1, "result": "submitted for evaluation"})+"\n")
                     return files, {**summary, "practices": practices}
@@ -1598,13 +1631,64 @@ def comparison(incumbent, candidate):
     return (new > old) - (new < old), scores
 
 
-def compare(store, model, number, versions, arenas, seconds, repeats, purpose, jobs=1):
+def _arena_progress_stats(incumbent, candidate):
+    inc_by_a, cand_by_a = {}, {}
+    for old, new in zip(incumbent, candidate):
+        inc_by_a.setdefault(old["arena"], []).append(float(old.get("progress", 0.0)))
+        cand_by_a.setdefault(new["arena"], []).append(float(new.get("progress", 0.0)))
+    stats = {}
+    for arena in sorted(set(inc_by_a) & set(cand_by_a)):
+        iv, cv = inc_by_a[arena], cand_by_a[arena]
+        stats[arena] = {
+            "inc_mean": sum(iv) / len(iv),
+            "cand_mean": sum(cv) / len(cv),
+            "inc_spread": max(iv) - min(iv),
+            "cand_spread": max(cv) - min(cv),
+        }
+    return stats
+
+
+def _needs_confirmation(incumbent, candidate, scores):
+    """Return a reason string when a progress-only win is noisy/marginal and needs paired confirmation."""
+    inc_s, cand_s = scores
+    if cand_s["wins"] != inc_s["wins"] or cand_s["losses"] != inc_s["losses"]:
+        return None
+    margin = round(cand_s["mean_progress"] - inc_s["mean_progress"], 3)
+    stats = _arena_progress_stats(incumbent, candidate)
+    reasons = []
+    if margin < 0.75:
+        reasons.append(f"small margin {margin:+.3f}")
+    for arena, st in stats.items():
+        if st["cand_mean"] < st["inc_mean"] - 0.1:
+            reasons.append(f"arena {arena} regressed {st['cand_mean']:.3f} vs {st['inc_mean']:.3f}")
+        if st["inc_spread"] >= 1.5:
+            reasons.append(f"incumbent {arena} spread {st['inc_spread']:.3f}")
+        elif st["cand_spread"] >= 1.5:
+            reasons.append(f"candidate {arena} spread {st['cand_spread']:.3f}")
+    return "; ".join(reasons) if reasons else None
+
+
+def _severe_arena_regression(incumbent, candidate, scores):
+    """Return description if candidate traded away an arena (>=0.5 drop) without a breakthrough (>=2.0 net)."""
+    inc_s, cand_s = scores
+    if cand_s["wins"] != inc_s["wins"] or cand_s["losses"] != inc_s["losses"]:
+        return None
+    net = cand_s["mean_progress"] - inc_s["mean_progress"]
+    if net >= 2.0:
+        return None
+    for arena, st in _arena_progress_stats(incumbent, candidate).items():
+        if st["cand_mean"] < st["inc_mean"] - 0.5:
+            return f"arena {arena} regressed ({st['cand_mean']:.3f} vs {st['inc_mean']:.3f}, net {net:+.3f})"
+    return None
+
+
+def _run_paired_matches(store, model, number, versions, arenas, seconds, repeats, purpose, jobs=1, repeat_offset=0):
     sources = (store.files(versions[0]), store.files(versions[1]))
     schedule = []
     for repeat in range(repeats):
         for index, alias in enumerate(arenas):
             slot = repeat * len(arenas) + index
-            order = (0, 1) if (number+repeat+index) % 2 == 0 else (1, 0)
+            order = (0, 1) if (number + repeat_offset + repeat + index) % 2 == 0 else (1, 0)
             for side in order:
                 schedule.append((slot, alias, side))
     total_slots = repeats * len(arenas)
@@ -1653,9 +1737,16 @@ def compare(store, model, number, versions, arenas, seconds, repeats, purpose, j
             raise first_candidate_err
         if first_other_err is not None:
             raise first_other_err
-    verdict, summaries = comparison(*reports)
+    return reports[0], reports[1]
+
+
+def compare(store, model, number, versions, arenas, seconds, repeats, purpose, jobs=1):
+    inc_reports, cand_reports = _run_paired_matches(
+        store, model, number, versions, arenas, seconds, repeats, purpose, jobs=jobs
+    )
+    verdict, summaries = comparison(inc_reports, cand_reports)
     return verdict, {"incumbent": summaries[0], "candidate": summaries[1],
-                     "matches": [[r["id"] for r in side] for side in reports]}
+                     "matches": [[r["id"] for r in inc_reports], [r["id"] for r in cand_reports]]}
 
 
 def round_once(store, model, profile, max_steps, jobs=1):
@@ -1685,11 +1776,43 @@ def round_once(store, model, profile, max_steps, jobs=1):
         candidate = store.version(files)
         store.stage(number, candidate, detail)
         arenas, seconds, repeats = PROFILES[profile]
-        improvement, detail["training"] = compare(store, model, number, (parent, candidate),
-                                                   arenas, seconds, repeats, "comparison", jobs=jobs)
+        inc_reports, cand_reports = _run_paired_matches(
+            store, model, number, (parent, candidate), arenas, seconds, repeats, "comparison", jobs=jobs
+        )
+        improvement, scores = comparison(inc_reports, cand_reports)
+        detail["training"] = {
+            "incumbent": scores[0], "candidate": scores[1],
+            "matches": [[r["id"] for r in inc_reports], [r["id"] for r in cand_reports]],
+        }
         if improvement <= 0:
             detail["reason"] = "Candidate did not improve the matched comparison"
             return finish("rejected")
+        if profile == "standard" and repeats >= 2:
+            confirm_reason = _needs_confirmation(inc_reports, cand_reports, scores)
+            if confirm_reason is not None:
+                print(f"  confirming comparison ({confirm_reason}): running {repeats} extra paired repeats", flush=True)
+                inc2, cand2 = _run_paired_matches(
+                    store, model, number, (parent, candidate), arenas, seconds, repeats, "comparison",
+                    jobs=jobs, repeat_offset=repeats,
+                )
+                verdict2, _ = comparison(inc2, cand2)
+                all_inc = inc_reports + inc2
+                all_cand = cand_reports + cand2
+                improvement, scores = comparison(all_inc, all_cand)
+                detail["training"] = {
+                    "incumbent": scores[0], "candidate": scores[1],
+                    "matches": [[r["id"] for r in all_inc], [r["id"] for r in all_cand]],
+                    "confirmation_reason": confirm_reason,
+                    "confirmed": verdict2 > 0 and improvement > 0,
+                }
+                if verdict2 <= 0 or improvement <= 0:
+                    detail["reason"] = f"Candidate did not hold improvement in paired confirmation ({confirm_reason})"
+                    return finish("rejected")
+                inc_reports, cand_reports = all_inc, all_cand
+            severe_reg = _severe_arena_regression(inc_reports, cand_reports, scores)
+            if severe_reg is not None:
+                detail["reason"] = f"Candidate regressed on an evaluation arena ({severe_reg})"
+                return finish("rejected")
         if profile == "standard":
             validation, detail["validation"] = compare(store, model, number, (parent, candidate),
                                                         ("V",), seconds, repeats, "validation", jobs=jobs)
