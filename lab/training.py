@@ -552,7 +552,7 @@ def _incumbent_at_duration(samples_list, duration):
         reps.append(summarize(sub, "timeout"))
     if not reps:
         return None
-    achieved = [m for m in SCORED_MILESTONES if sum(_milestone_value(r, m) > 0 for r in reps) * 2 >= len(reps)]
+    achieved = [m for m in SCORED_MILESTONES if sum(_milestone_value(r, m) > 0 for r in reps) * 2 > len(reps)]
     return {
         "mean_progress": round(sum(float(r.get("progress", 0.0)) for r in reps) / len(reps), 3),
         "achieved_milestones": achieved,
@@ -609,7 +609,7 @@ def _experiment_delta(evaluation):
         if old and new:
             inc_by_arena.setdefault(old["arena"], []).append(old)
             cand_by_arena.setdefault(new["arena"], []).append(new)
-    new_ms, lost_ms = {}, {}
+    new_ms, lost_ms, arena_delta = {}, {}, {}
     for arena in sorted(set(inc_by_arena) & set(cand_by_arena)):
         inc_hit = {m for m in SCORED_MILESTONES if any(_milestone_value(g, m) > 0 for g in inc_by_arena[arena])}
         cand_hit = {m for m in SCORED_MILESTONES if any(_milestone_value(g, m) > 0 for g in cand_by_arena[arena])}
@@ -619,9 +619,14 @@ def _experiment_delta(evaluation):
             new_ms[arena] = gained
         if lost:
             lost_ms[arena] = lost
+        inc_mean = sum(float(g.get("progress", 0.0)) for g in inc_by_arena[arena]) / len(inc_by_arena[arena])
+        cand_mean = sum(float(g.get("progress", 0.0)) for g in cand_by_arena[arena]) / len(cand_by_arena[arena])
+        arena_delta[arena] = round(cand_mean - inc_mean, 3)
     delta = {"new_milestones": new_ms}
     if inc_s.get("mean_progress") is not None and cand_s.get("mean_progress") is not None:
         delta["vs_incumbent"] = round(cand_s["mean_progress"] - inc_s["mean_progress"], 3)
+    if arena_delta:
+        delta["arena_delta"] = arena_delta
     if lost_ms:
         delta["lost_milestones"] = lost_ms
     return delta
@@ -708,7 +713,7 @@ def _compact_tool_call(tc):
     return {**tc, "function": {**fn, "arguments": json.dumps(compacted, ensure_ascii=False)}}
 
 
-def compact_history(messages, keep_recent=14, budget=110000):
+def compact_history(messages, keep_recent=14, budget=130000):
     total = sum(len(str(m.get("content") or "")) + len(str(m.get("tool_calls") or "")) for m in messages)
     if total <= budget or len(messages) <= 2 + keep_recent:
         return
@@ -724,7 +729,7 @@ def initial_workspace_summary(parent_files):
     manifest = {name: {"lines": len(text.splitlines()), "bytes": len(text.encode())}
                 for name, text in sorted(parent_files.items())}
     inline = {}
-    budget = 40000
+    budget = 64000
     ordered = [n for n in ("build.sh", "player.py") if n in parent_files] + [
         n for n in sorted(parent_files) if n not in ("build.sh", "player.py")
     ]
@@ -734,7 +739,7 @@ def initial_workspace_summary(parent_files):
             inline[name] = text
             budget -= len(text)
         elif name == "player.py":
-            inline[name] = text[:24000] + "\n# [truncated; use read with start_line/end_line]"
+            inline[name] = text[:32000] + "\n# [truncated; use read with start_line/end_line]"
             budget = 0
     return manifest, inline
 
@@ -786,14 +791,117 @@ def _trailing_streak(items, target):
     return streak
 
 
-def _lost_no_gain_practices(cur_pracs):
-    return [
-        p for p in cur_pracs
-        if not p["unlocked"] and (
-            (p.get("incumbent_at_t") is not None and p["seconds"] >= 90 and p.get("missed_expected"))
-            or (p.get("incumbent_at_t") is None and p["seconds"] >= 120 and len(p["not_yet_hit"]) >= 2)
-        )
+def _is_practice_regression(p):
+    """True when a single practice run regressed incumbent milestones without net progress gain."""
+    at_t = p.get("incumbent_at_t")
+    prog = float(p.get("progress") or 0.0)
+    if at_t is not None:
+        if prog >= float(at_t) + 0.5:
+            return False
+        if p["seconds"] >= 90 and p.get("missed_expected"):
+            if not p["unlocked"]:
+                return True
+            if p["seconds"] >= 120 and prog < float(at_t) - 1.0:
+                return True
+        return False
+    return not p["unlocked"] and p["seconds"] >= 120 and len(p["not_yet_hit"]) >= 2
+
+
+def _unrecovered_regressions(cur_pracs):
+    """Return latest per-arena practice records that are still in a regressed state."""
+    latest_by_arena = {}
+    for p in cur_pracs:
+        latest_by_arena[p["arena"]] = p
+    return [p for p in latest_by_arena.values() if _is_practice_regression(p)]
+
+
+def _hard_submit_regression(cur_pracs):
+    """Return worst practice when cur_id has an unmistakable unrecovered regression that should not be overridden."""
+    unrecovered = _unrecovered_regressions(cur_pracs)
+    if not unrecovered:
+        return None
+    by_arena = {}
+    for p in cur_pracs:
+        by_arena.setdefault(p["arena"], []).append(p)
+    for p in unrecovered:
+        runs = by_arena.get(p["arena"], [])
+        if len(runs) >= 2 and all(_is_practice_regression(r) for r in runs):
+            return p
+    arena_deltas = []
+    for runs in by_arena.values():
+        latest = runs[-1]
+        if latest.get("incumbent_at_t") is not None:
+            arena_deltas.append(float(latest.get("progress") or 0.0) - float(latest["incumbent_at_t"]))
+    mean_delta = (sum(arena_deltas) / len(arena_deltas)) if arena_deltas else None
+    severe_collapses = [
+        p for p in unrecovered
+        if p.get("incumbent_at_t") is not None
+        and p["seconds"] >= 180
+        and float(p.get("progress") or 0.0) < float(p["incumbent_at_t"]) - 1.5
     ]
+    if severe_collapses and mean_delta is not None and mean_delta < -0.25:
+        return min(severe_collapses, key=lambda p: float(p.get("progress") or 0.0) - float(p["incumbent_at_t"]))
+    return None
+
+
+def _best_fallback_snapshot(candidate_snapshots, version_practices, eval_arenas):
+    """Select the strongest verified modified snapshot, preferring cross-arena clean versions."""
+    best_files = None
+    best_rank = None
+    eval_set = set(eval_arenas)
+    for order, (ver, files) in enumerate(candidate_snapshots.items()):
+        pracs = version_practices.get(ver) or []
+        if not pracs:
+            continue
+        by_arena = {}
+        for p in pracs:
+            by_arena.setdefault(p["arena"], []).append(p)
+        clean_eval_arenas = 0
+        clean_total_arenas = 0
+        unrecovered_regs = 0
+        hard_collapsed = False
+        deltas = []
+        unlocked_all = set()
+        for arena, runs in by_arena.items():
+            latest = runs[-1]
+            unlocked_all.update(latest.get("unlocked") or ())
+            prog = float(latest.get("progress") or 0.0)
+            if latest.get("incumbent_at_t") is not None:
+                deltas.append(prog - float(latest["incumbent_at_t"]))
+            elif latest.get("incumbent_mean") is not None:
+                deltas.append(prog - float(latest["incumbent_mean"]))
+            else:
+                deltas.append(prog)
+            if _is_practice_regression(latest):
+                unrecovered_regs += 1
+                if (
+                    latest.get("incumbent_at_t") is not None
+                    and latest["seconds"] >= 120
+                    and prog < float(latest["incumbent_at_t"]) - 1.0
+                ):
+                    hard_collapsed = True
+            elif (
+                latest.get("severe_regression")
+                and latest["seconds"] >= 120
+                and (latest.get("time_matched_prog_drop") or latest.get("beat_by_inc_drop"))
+                and not latest.get("unlocked")
+            ):
+                unrecovered_regs += 1
+            else:
+                clean_total_arenas += 1
+                if arena in eval_set:
+                    clean_eval_arenas += 1
+        mean_delta = round(sum(deltas) / len(deltas), 3) if deltas else 0.0
+        if unrecovered_regs >= len(by_arena):
+            continue
+        if (hard_collapsed or unrecovered_regs > 0) and mean_delta < 0:
+            continue
+        all_clean = 1 if unrecovered_regs == 0 else 0
+        rank = (all_clean, clean_eval_arenas, clean_total_arenas, len(unlocked_all), mean_delta, order)
+        if best_rank is None or rank >= best_rank:
+            best_rank = rank
+            best_files = files
+    return best_files
 
 
 READ_ONLY_TOOLS = {"shell", "read", "game_spec", "read_version"}
@@ -837,7 +945,6 @@ def develop(store, model, number, profile, parent, context, max_steps):
                 row["parent"] == parent
                 and row["status"] == "rejected"
                 and isinstance(md, dict)
-                and not md.get("new_milestones")
                 and (md.get("vs_incumbent") or 0) <= 0
             ):
                 stagnant_evals.append(entry)
@@ -860,13 +967,24 @@ def develop(store, model, number, profile, parent, context, max_steps):
                 ((e.get("training") or {}).get("candidate") or {}).get("mean_progress", 0)
                 for e in stagnant_evals
             )
-            init_payload["stagnation_note"] = (
-                f"Last {len(stagnant_evals)} evaluated rounds on champion {parent[:10]} unlocked 0 new milestones "
-                f"(best mean_progress {best_recent} vs incumbent {baseline['mean_progress']}); do not repeat their "
-                "rejected hypotheses or rewrite working modules from scratch—target a missing milestone from "
-                "incumbent_baseline, inspect live building() state in practice if needed, and make small verified "
-                "edits (use restore_champion if an edit regresses)."
-            )
+            any_new_ms = any((e.get("milestone_delta") or {}).get("new_milestones") for e in stagnant_evals)
+            if not any_new_ms:
+                init_payload["stagnation_note"] = (
+                    f"Last {len(stagnant_evals)} evaluated rounds on champion {parent[:10]} unlocked 0 new milestones "
+                    f"(best mean_progress {best_recent} vs incumbent {baseline['mean_progress']}); do not repeat their "
+                    "rejected hypotheses or rewrite working modules from scratch—target a missing milestone from "
+                    "incumbent_baseline, inspect live building() state in practice if needed, and make small verified "
+                    "edits (use restore_champion if an edit regresses)."
+                )
+            else:
+                init_payload["stagnation_note"] = (
+                    f"Last {len(stagnant_evals)} evaluated rounds on champion {parent[:10]} were rejected "
+                    f"(best mean_progress {best_recent} vs incumbent {baseline['mean_progress']}); some unlocked "
+                    "partial milestones on one arena yet still lost mean_progress due to regressions or intermittent "
+                    "collapses across evaluation games. Do not repeat their rejected hypotheses—diagnose why existing "
+                    "milestones fail intermittently across runs, verify reliability on every eval_arena, and make "
+                    "small targeted edits (use restore_champion if an edit regresses)."
+                )
     messages = [
         {"role": "system", "content": SYSTEM + "\n" + PROTOCOL},
         {"role": "user", "content": json.dumps(init_payload, ensure_ascii=False)},
@@ -889,8 +1007,8 @@ def develop(store, model, number, profile, parent, context, max_steps):
     read_only_streak = 0
     last_workspace_ver = parent
     stuck_abort = False
+    candidate_snapshots = {}
     last_good_files = None
-    last_good_score = None
     call_history = []
     shell_templates = []
     directory = DATA / "rounds" / str(number)
@@ -1005,8 +1123,8 @@ def develop(store, model, number, profile, parent, context, max_steps):
                     result = restore_champion_files(dev, parent_files, path=restore_path)
                     regression_streak = 0
                     if not restore_path:
+                        candidate_snapshots.clear()
                         last_good_files = None
-                        last_good_score = None
                         no_new_milestone_practices = 0
                         modified_practiced_arenas.clear()
                         last_workspace_ver = parent
@@ -1097,11 +1215,12 @@ def develop(store, model, number, profile, parent, context, max_steps):
                                     beat_by_inc_drop = (
                                         inc_prac is not None and duration >= inc_prac[0] and prog < inc_prac[1] - 0.15
                                     )
+                                    clear_prog_gain = at_t is not None and prog >= at_t["mean_progress"] + 0.5
                                     if at_t is not None:
                                         missed_expected = missed_at_t
                                         time_matched_prog_drop = (duration >= 120 and prog < at_t["mean_progress"] - 0.15)
                                         severe_regression = (
-                                            bool(missed_expected and duration >= 90)
+                                            (bool(missed_expected and duration >= 90) and not clear_prog_gain)
                                             or time_matched_prog_drop
                                             or beat_by_inc_prac
                                         )
@@ -1174,28 +1293,22 @@ def develop(store, model, number, profile, parent, context, max_steps):
                                     "not_yet_hit": not_yet_hit,
                                     "missed_expected": missed_expected,
                                     "incumbent_at_t": at_t["mean_progress"] if at_t is not None else None,
+                                    "incumbent_mean": float(arena_base["mean_progress"]) if arena_base else None,
                                     "time_matched_prog_drop": time_matched_prog_drop,
                                     "beat_by_inc_drop": beat_by_inc_drop,
                                     "severe_regression": severe_regression,
                                 })
                             if _has_meaningful_change(snap, parent_files):
-                                clearly_broken_fallback = (
-                                    severe_regression
-                                    and not unlocked
-                                    and duration >= 120
-                                    and bool(missed_expected or time_matched_prog_drop or beat_by_inc_drop)
+                                candidate_snapshots[result["version"]] = snap
+                                last_good_files = _best_fallback_snapshot(
+                                    candidate_snapshots, version_practices, eval_arenas
                                 )
-                                if not clearly_broken_fallback:
-                                    inc_ref = (
-                                        at_t["mean_progress"] if at_t is not None
-                                        else (float(arena_base["mean_progress"]) if arena_base else 0.0)
-                                    )
-                                    cand_score = (0 if severe_regression else 1, len(unlocked), round(prog - inc_ref, 3))
-                                    if last_good_files is None or last_good_score is None or cand_score >= last_good_score:
-                                        last_good_files = snap
-                                        last_good_score = cand_score
                         else:
                             zero_action_versions.add(result["version"])
+                            candidate_snapshots.pop(result["version"], None)
+                            last_good_files = _best_fallback_snapshot(
+                                candidate_snapshots, version_practices, eval_arenas
+                            )
                             if result["version"] != parent:
                                 regression_streak += 1
                             note = (
@@ -1205,6 +1318,10 @@ def develop(store, model, number, profile, parent, context, max_steps):
                             result["note"] = f"{result['note']} {note}" if result.get("note") else note
                     else:
                         failed_versions.add(result["version"])
+                        candidate_snapshots.pop(result["version"], None)
+                        last_good_files = _best_fallback_snapshot(
+                            candidate_snapshots, version_practices, eval_arenas
+                        )
                         failed_practice_streak += 1
                         total_failed_practices += 1
                         practice_failed = True
@@ -1234,13 +1351,23 @@ def develop(store, model, number, profile, parent, context, max_steps):
                     cur_pracs = version_practices.get(cur_id) or []
                     steps_left_now = max_steps - i - 1
                     submit_key = (cur_id, len(cur_pracs))
-                    lost_no_gain = _lost_no_gain_practices(cur_pracs)
+                    unrecovered_regs = _unrecovered_regressions(cur_pracs)
+                    hard_reg = _hard_submit_regression(cur_pracs)
                     all_below_t = bool(cur_pracs) and all(
                         p.get("incumbent_at_t") is not None
                         and p["seconds"] >= 120
                         and float(p.get("progress") or 0.0) < p["incumbent_at_t"] - 0.15
                         for p in cur_pracs
                     )
+                    if hard_reg is not None:
+                        missed = hard_reg.get("missed_expected") or hard_reg["not_yet_hit"]
+                        raise ValueError(
+                            f"refused submit: source {cur_id[:10]} has an unrecovered severe regression on arena "
+                            f"{hard_reg['arena']} ({hard_reg['seconds']}s, progress {hard_reg['progress']} vs incumbent "
+                            f"{hard_reg.get('incumbent_at_t')}, missing incumbent milestones {missed}). Fix the "
+                            f"regression, pass practice on arena {hard_reg['arena']}, or call restore_champion "
+                            "(cannot override without fixing or re-verifying)."
+                        )
                     if steps_left_now >= 1 and submit_key not in warned_submit_checks:
                         if not cur_pracs:
                             warned_submit_checks.add(submit_key)
@@ -1249,15 +1376,15 @@ def develop(store, model, number, profile, parent, context, max_steps):
                                 f"last edit; run practice on arena {eval_arenas[0]} to verify your changes before submitting "
                                 "(or call submit again to override)."
                             )
-                        if lost_no_gain:
-                            worst = max(lost_no_gain, key=lambda p: len(p.get("missed_expected") or p["not_yet_hit"]))
+                        if unrecovered_regs:
+                            worst = max(unrecovered_regs, key=lambda p: len(p.get("missed_expected") or p["not_yet_hit"]))
                             missed = worst.get("missed_expected") or worst["not_yet_hit"]
                             warned_submit_checks.add(submit_key)
                             raise ValueError(
                                 f"refused premature submit: source {cur_id[:10]} regressed in practice on arena {worst['arena']} "
                                 f"({worst['seconds']}s, progress {worst['progress']}, missing incumbent milestones {missed}, "
-                                "0 new milestones unlocked). Fix the regression or call restore_champion to revert broken files; "
-                                "if you are certain this improves over eval_seconds, call submit again."
+                                f"{len(worst['unlocked'])} new milestones unlocked). Fix the regression or call restore_champion "
+                                "to revert broken files; if you are certain this improves over eval_seconds, call submit again."
                             )
                         if all_below_t:
                             worst = min(cur_pracs, key=lambda p: float(p.get("progress") or 0.0) - p["incumbent_at_t"])
@@ -1280,17 +1407,21 @@ def develop(store, model, number, profile, parent, context, max_steps):
                                     "(or call submit again to override)."
                                 )
                     elif steps_left_now == 0:
-                        if not cur_pracs and regression_streak >= 2:
-                            raise ValueError(
-                                f"refused unverified final-step submit: source {cur_id[:10]} was never practiced after "
-                                f"{regression_streak} consecutive regressed practices"
+                        if not cur_pracs and (regression_streak >= 1 or last_good_files is not None):
+                            reason = (
+                                f"after {regression_streak} consecutive regressed practice(s)"
+                                if regression_streak >= 1
+                                else "while a verified passing practice snapshot is available"
                             )
-                        if lost_no_gain and submit_key not in warned_submit_checks:
-                            worst = max(lost_no_gain, key=lambda p: len(p.get("missed_expected") or p["not_yet_hit"]))
+                            raise ValueError(
+                                f"refused unverified final-step submit: source {cur_id[:10]} was never practiced {reason}"
+                            )
+                        if unrecovered_regs and submit_key not in warned_submit_checks:
+                            worst = max(unrecovered_regs, key=lambda p: len(p.get("missed_expected") or p["not_yet_hit"]))
                             missed = worst.get("missed_expected") or worst["not_yet_hit"]
                             raise ValueError(
                                 f"refused regressed final-step submit: source {cur_id[:10]} missed incumbent milestones {missed} "
-                                f"on arena {worst['arena']} ({worst['seconds']}s, progress {worst['progress']}) with 0 new milestones unlocked"
+                                f"on arena {worst['arena']} ({worst['seconds']}s, progress {worst['progress']})"
                             )
                     trace.write(json.dumps({"step": i+1, "result": "submitted for evaluation"})+"\n")
                     return files, {**summary, "practices": practices}
@@ -1406,16 +1537,18 @@ def develop(store, model, number, profile, parent, context, max_steps):
                 raise CandidateError("working tree performed no game actions in practice")
             cur_pracs = version_practices.get(cur_id) or []
             if cur_pracs:
-                if _lost_no_gain_practices(cur_pracs) or all(
+                if _unrecovered_regressions(cur_pracs) or all(
                     not p["unlocked"] and p["seconds"] >= 120
                     and (p.get("time_matched_prog_drop") or p.get("beat_by_inc_drop"))
                     for p in cur_pracs
                 ):
-                    raise CandidateError("working tree regressed in practice without unlocking new milestones")
+                    raise CandidateError("working tree regressed in practice")
             elif last_good_files is not None:
                 raise CandidateError("working tree unverified in practice")
             elif regression_streak >= 2:
                 raise CandidateError("working tree unverified after repeated practice regressions")
+            elif regression_streak >= 1:
+                raise CandidateError("working tree unverified after practice regression")
             note = "step limit reached; evaluating the last buildable working tree"
         except (ValueError, CandidateError) as error:
             if str(error).startswith("source unchanged") or last_good_files is None:
