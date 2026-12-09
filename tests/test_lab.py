@@ -1168,10 +1168,12 @@ class ObservationBufferTests(unittest.TestCase):
         self.assertEqual(len(areas), 4)
         self.assertEqual(areas[0]["t"], 0.1)
         self.assertEqual(areas[-1]["t"], 120.0)
-        # Self keeps initial (t=0.0) + last 16 (sampled at 2.0s cadence) = 17 total.
+        # Self keeps initial (t=0.0) + periodic 20s mid-match checkpoints (20,40,60,80) + last 16 (2.0s cadence) = 21 total.
         selfs = [e for e in entries if e["request"]["op"] == "self"]
-        self.assertEqual(len(selfs), 17)
+        self.assertEqual(len(selfs), 21)
         self.assertEqual(selfs[0]["t"], 0.0)
+        for cp in (20.0, 40.0, 60.0, 80.0):
+            self.assertIn(cp, [e["t"] for e in selfs])
         self.assertEqual(selfs[-1]["t"], 120.0)
         self.assertAlmostEqual(selfs[-1]["t"] - selfs[-2]["t"], 2.0)
 
@@ -1893,3 +1895,310 @@ class RegressionGuardAndRestoreTests(unittest.TestCase):
 
         self.assertEqual(rounds_run, ["standard"])
         self.assertIn("Stopping cleanly after completed round", buf.getvalue())
+
+    def test_game_spec_vanilla_units_and_inline_workspace_budget(self):
+        from lab.training import initial_workspace_summary
+        all_units = lookup_game_spec("units")
+        self.assertIn("dagger", all_units["units"])
+        self.assertIn("flare", all_units["units"])
+        self.assertIn("mono", all_units["units"])
+        self.assertLess(len(json.dumps(all_units)), 20000)
+        self.assertIn("suicideDamage", all_units["units"]["crawler"])
+        self.assertNotIn("approxDps", all_units["units"]["crawler"])
+        raw_units = json.dumps(all_units).lower()
+        for asset, title in MAPS.values():
+            self.assertNotIn(asset.lower(), raw_units)
+            self.assertNotIn(title.lower(), raw_units)
+
+        mixed = lookup_game_spec("ground-factory, dagger, flare, bogus-thing")
+        self.assertEqual(list(mixed["blocks"].keys()), ["ground-factory"])
+        self.assertEqual(sorted(mixed["units"].keys()), ["dagger", "flare"])
+        self.assertEqual(mixed["unknown"], ["bogus-thing"])
+
+        unit_only = lookup_game_spec("dagger,mono")
+        self.assertNotIn("blocks", unit_only)
+        self.assertEqual(sorted(unit_only["units"].keys()), ["dagger", "mono"])
+
+        # initial_workspace_summary fits ~33 kB multi-module champions without dropping tools/scan.py or tools/state.py.
+        files = {
+            "build.sh": "true\n",
+            "player.py": "a" * 7000,
+            "tools/combat.py": "b" * 6000,
+            "tools/economy.py": "c" * 5000,
+            "tools/power.py": "d" * 4000,
+            "tools/production.py": "e" * 4000,
+            "tools/scan.py": "f" * 6000,
+            "tools/state.py": "g" * 3000,
+        }
+        _, inline = initial_workspace_summary(files)
+        self.assertEqual(set(inline.keys()), set(files.keys()))
+
+    def test_multi_round_incumbent_baseline_smooths_single_fluke(self):
+        from lab.training import _incumbent_comparison, _incumbent_at_duration, _load_match_samples
+        with tempfile.TemporaryDirectory() as temp, patch("lab.state.DATA", Path(temp)), patch("lab.training.DATA", Path(temp)):
+            store = Store()
+            self.addCleanup(store.db.close)
+            matches_dir = Path(temp) / "matches"
+
+            def write_match(mid, arena, samples):
+                d = matches_dir / mid
+                d.mkdir(parents=True, exist_ok=True)
+                rep = summarize(samples, "timeout")
+                (d / "samples.json").write_text(json.dumps(samples))
+                (d / "result.json").write_text(json.dumps({
+                    "arena": arena, "purpose": "comparison", "wave": 1, "duration": samples[-1]["t"],
+                    "requests": {"self": 100, "build": 50}, "accepted_actions": 50, "action_errors": [],
+                    **rep,
+                }))
+                return rep
+
+            good_b = [
+                {"t": 0.0, "enemy_hp": 1000, "enemy_base_hp": 300000, "drills": 0, "smelters": 0, "factories": 0, "reconstructors": 0, "power_gen": 0, "units": 0, "heavy": 0, "silicon": 0, "graphite": 0, "titanium": 0, "lead": 0, "copper": 0, "wave": 1},
+                {"t": 240.0, "enemy_hp": 1000, "enemy_base_hp": 300000, "drills": 4, "smelters": 1, "factories": 1, "reconstructors": 0, "power_gen": 89, "units": 6, "heavy": 0, "silicon": 0, "graphite": 0, "titanium": 0, "lead": 0, "copper": 0, "wave": 2},
+                {"t": 480.0, "enemy_hp": 1000, "enemy_base_hp": 300000, "drills": 4, "smelters": 1, "factories": 1, "reconstructors": 0, "power_gen": 89, "units": 8, "heavy": 0, "silicon": 0, "graphite": 0, "titanium": 0, "lead": 0, "copper": 0, "wave": 3},
+            ]
+            fluke_b = [
+                {"t": 0.0, "enemy_hp": 1000, "enemy_base_hp": 300000, "drills": 0, "smelters": 0, "factories": 0, "reconstructors": 0, "power_gen": 0, "units": 0, "heavy": 0, "silicon": 0, "graphite": 0, "titanium": 0, "lead": 0, "copper": 0, "wave": 1},
+                {"t": 240.0, "enemy_hp": 1000, "enemy_base_hp": 300000, "drills": 3, "smelters": 1, "factories": 1, "reconstructors": 0, "power_gen": 89, "units": 0, "heavy": 0, "silicon": 0, "graphite": 0, "titanium": 0, "lead": 0, "copper": 0, "wave": 2},
+                {"t": 480.0, "enemy_hp": 1000, "enemy_base_hp": 300000, "drills": 3, "smelters": 1, "factories": 1, "reconstructors": 0, "power_gen": 89, "units": 0, "heavy": 0, "silicon": 0, "graphite": 0, "titanium": 0, "lead": 0, "copper": 0, "wave": 3},
+            ]
+            r1, parent = store.begin("standard")
+            c1 = store.version({"build.sh": "true\n", "player.py": "# c1\n"})
+            rep_g1 = write_match("m-r1-b1", "B", good_b)
+            rep_g2 = write_match("m-r1-b2", "B", good_b)
+            store.stage(r1, c1, {})
+            store.finish(r1, "rejected", {
+                "training": {
+                    "incumbent": {"games": 2, "wins": 0, "losses": 0, "mean_progress": rep_g1["progress"]},
+                    "candidate": {"games": 2, "wins": 0, "losses": 0, "mean_progress": 3.0},
+                    "matches": (["m-r1-b1", "m-r1-b2"], ["m-r1-b1", "m-r1-b2"]),
+                },
+            })
+
+            r2, _ = store.begin("standard")
+            c2 = store.version({"build.sh": "true\n", "player.py": "# c2\n"})
+            rep_g3 = write_match("m-r2-b1", "B", good_b)
+            rep_f = write_match("m-r2-b2", "B", fluke_b)
+            store.stage(r2, c2, {})
+            store.finish(r2, "rejected", {
+                "training": {
+                    "incumbent": {"games": 2, "wins": 0, "losses": 0, "mean_progress": round((rep_g3["progress"] + rep_f["progress"]) / 2, 3)},
+                    "candidate": {"games": 2, "wins": 0, "losses": 0, "mean_progress": 3.0},
+                    "matches": (["m-r2-b1", "m-r2-b2"], ["m-r2-b1", "m-r2-b2"]),
+                },
+            })
+
+            rows = store.history("standard", 20)
+            base = _incumbent_baseline(rows, parent, exclude_round=999)
+            self.assertEqual(base["from_round"], r2)
+            self.assertEqual(base["rounds_sampled"], 2)
+            self.assertEqual(base["arenas"]["B"]["games"], 4)
+            # 3x 8.57 + 1x 3.0 -> 7.177 (not distorted down to 5.785 by the single latest round!).
+            expected_mean = round((3 * rep_g1["progress"] + rep_f["progress"]) / 4, 3)
+            self.assertEqual(base["mean_progress"], expected_mean)
+            self.assertEqual(base["arenas"]["B"]["mean_progress"], expected_mean)
+            comp = _incumbent_comparison(rows, parent, exclude_round=999)
+            loaded = [_load_match_samples(mid) for mid, _ in comp[2]["B"]]
+            at_240 = _incumbent_at_duration(loaded, 240)
+            self.assertIn("units", at_240["achieved_milestones"])
+            self.assertGreater(at_240["mean_progress"], 6.8)
+
+    def test_read_only_loop_guard_catches_shell_read_game_spec_alternation(self):
+        with tempfile.TemporaryDirectory() as temp, patch("lab.state.DATA", Path(temp)), patch("lab.training.DATA", Path(temp)):
+            store = Store()
+            self.addCleanup(store.db.close)
+            r1, parent = store.begin("standard")
+            state = {"files": dict(store.files(parent))}
+            seen = []
+
+            class FakeWorker:
+                def __init__(self, files, **kw):
+                    pass
+                def __enter__(self):
+                    return self
+                def __exit__(self, *exc):
+                    pass
+                def snapshot(self):
+                    return dict(state["files"])
+                def build(self):
+                    pass
+
+            def tc(cid, name, args):
+                return {"tool_calls": [{"id": cid, "function": {"name": name, "arguments": json.dumps(args)}}]}
+
+            # Alternate shell/read/game_spec (never exceeds shell_no_edit_streak=8) -> warns at 12 & 16, blocks at 21..26 -> aborts!
+            pattern = []
+            for k in range(28):
+                if k % 5 == 0:
+                    pattern.append(tc(f"r{k}", "read", {"path": "player.py", "start_line": 1, "end_line": 10 + k}))
+                elif k % 5 == 3:
+                    pattern.append(tc(f"g{k}", "game_spec", {"query": "conveyor" if k % 2 == 0 else "dagger"}))
+                else:
+                    pattern.append(tc(f"s{k}", "shell", {"command": f"echo probe_{chr(97 + k % 26)}_{'z' * (k % 4)}"}))
+            calls = iter(pattern)
+
+            class FakeModel:
+                def completion(self, messages, tools=None):
+                    seen.append([dict(m) for m in messages])
+                    return next(calls)
+
+            def fake_ws(dev, call):
+                return "ok\n"
+
+            with patch("lab.training.Worker", FakeWorker), patch("lab.training.workspace_call", fake_ws), \
+                 redirect_stdout(io.StringIO()):
+                with self.assertRaises(CandidateError) as ctx:
+                    develop(store, FakeModel(), r1, "standard", parent, "ctx", max_steps=30)
+            self.assertIn("development aborted", str(ctx.exception))
+            self.assertEqual(len(seen), 26)
+            fb12 = json.loads(seen[12][-1]["content"])
+            self.assertIn("12 consecutive read-only calls", fb12.get("warning", ""))
+            fb16 = json.loads(seen[16][-1]["content"])
+            self.assertIn("16 consecutive read-only calls", fb16.get("warning", ""))
+            fb21 = json.loads(seen[21][-1]["content"])
+            self.assertIn("blocked prolonged read-only loop", fb21["result"]["error"])
+
+    def test_final_step_unverified_and_regressed_submit_and_step_limit_guards(self):
+        with tempfile.TemporaryDirectory() as temp, patch("lab.state.DATA", Path(temp)), patch("lab.training.DATA", Path(temp)):
+            store = Store()
+            self.addCleanup(store.db.close)
+            matches_dir = Path(temp) / "matches"
+
+            def write_match(mid, arena, samples):
+                d = matches_dir / mid
+                d.mkdir(parents=True, exist_ok=True)
+                rep = summarize(samples, "timeout")
+                (d / "samples.json").write_text(json.dumps(samples))
+                (d / "result.json").write_text(json.dumps({
+                    "arena": arena, "purpose": "comparison", "wave": 1, "duration": samples[-1]["t"],
+                    "requests": {"self": 100, "build": 50}, "accepted_actions": 50, "action_errors": [],
+                    **rep,
+                }))
+                return rep
+
+            samples_b = [
+                {"t": 0.0, "enemy_hp": 1000, "enemy_base_hp": 300000, "drills": 0, "smelters": 0, "factories": 0, "reconstructors": 0, "power_gen": 0, "units": 0, "heavy": 0, "silicon": 0, "graphite": 0, "titanium": 0, "lead": 0, "copper": 0, "wave": 1},
+                {"t": 240.0, "enemy_hp": 1000, "enemy_base_hp": 300000, "drills": 4, "smelters": 1, "factories": 1, "reconstructors": 0, "power_gen": 89, "units": 6, "heavy": 0, "silicon": 0, "graphite": 0, "titanium": 0, "lead": 0, "copper": 0, "wave": 2},
+                {"t": 480.0, "enemy_hp": 1000, "enemy_base_hp": 300000, "drills": 4, "smelters": 1, "factories": 1, "reconstructors": 0, "power_gen": 89, "units": 8, "heavy": 0, "silicon": 0, "graphite": 0, "titanium": 0, "lead": 0, "copper": 0, "wave": 3},
+            ]
+            rep_b = write_match("m-inc-B", "B", samples_b)
+            r1, parent = store.begin("standard")
+            c1 = store.version({"build.sh": "true\n", "player.py": "# prev\n"})
+            store.stage(r1, c1, {})
+            store.finish(r1, "rejected", {
+                "training": {
+                    "incumbent": {"games": 1, "wins": 0, "losses": 0, "mean_progress": rep_b["progress"]},
+                    "candidate": {"games": 1, "wins": 0, "losses": 0, "mean_progress": rep_b["progress"]},
+                    "matches": (["m-inc-B"], ["m-inc-B"]),
+                },
+            })
+
+            class FakeWorker:
+                def __init__(self, files, **kw):
+                    pass
+                def __enter__(self):
+                    return self
+                def __exit__(self, *exc):
+                    pass
+                def snapshot(self):
+                    return dict(cur_state["files"])
+                def build(self):
+                    pass
+
+            def tc(cid, name, args):
+                return {"tool_calls": [{"id": cid, "function": {"name": name, "arguments": json.dumps(args)}}]}
+
+            # Case 1 (R105): 2 consecutive regressed practices (inc beat_by_inc_drop + missing units),
+            # then unverified edit + final-step submit -> refused & rejected cleanly (saves 25 min eval)!
+            r2, _ = store.begin("standard")
+            cur_state = {"files": dict(store.files(parent))}
+            calls1 = iter([
+                tc("c1", "practice", {"arena": "B", "seconds": 240}),  # incumbent 8.432
+                tc("c2", "write", {"path": "player.py", "content": "# reg1\n"}),
+                tc("c3", "practice", {"arena": "B", "seconds": 240}),  # 8.15 (< inc 8.432 - 0.15)
+                tc("c4", "write", {"path": "player.py", "content": "# reg2\n"}),
+                tc("c5", "practice", {"arena": "B", "seconds": 240}),  # 3.0 (missing units)
+                tc("c6", "write", {"path": "player.py", "content": "# hail-mary-unverified\n"}),
+                tc("c7", "submit", {"hypothesis": "h", "change": "c", "expected": "e"}),  # final step (steps_left_now=0)
+            ])
+            replies1 = iter([
+                {"report": {"outcome": "timeout", "progress": 8.432, "gains": {"drills": 4, "smelters": 1, "factories": 1, "power_gen": 89, "units": 7}, "requests": {"self": 100, "build": 50}, "accepted_actions": 50}},
+                {"report": {"outcome": "timeout", "progress": 8.15, "gains": {"drills": 4, "smelters": 1, "factories": 1, "power_gen": 89, "units": 5}, "requests": {"self": 100, "build": 50}, "accepted_actions": 50}},
+                {"report": {"outcome": "timeout", "progress": 3.0, "gains": {"drills": 4, "smelters": 1, "factories": 1, "power_gen": 89, "units": 0}, "requests": {"self": 100, "build": 50}, "accepted_actions": 50}},
+            ])
+
+            class FakeModel1:
+                def completion(self, messages, tools=None):
+                    return next(calls1)
+
+            def fake_ws(dev, call):
+                cur_state["files"][call["path"]] = call["content"]
+                return "saved " + call["path"]
+
+            def fake_prac1(dev, model, arena, duration, practices, st):
+                ver = st.version(dev.snapshot())
+                practices.append("p-" + ver[:6])
+                return {"version": ver, **next(replies1)}
+
+            with patch("lab.training.Worker", FakeWorker), patch("lab.training.workspace_call", fake_ws), \
+                 patch("lab.training.practice", fake_prac1), redirect_stdout(io.StringIO()):
+                with self.assertRaises(CandidateError) as ctx1:
+                    develop(store, FakeModel1(), r2, "standard", parent, "ctx", max_steps=7)
+            self.assertIn("unverified after repeated practice regressions", str(ctx1.exception))
+
+            # Case 2: Good practiced snapshot followed by unverified last-step edit at step limit -> falls back to verified good snapshot!
+            r3, _ = store.begin("standard")
+            cur_state = {"files": dict(store.files(parent))}
+            calls2 = iter([
+                tc("c1", "write", {"path": "player.py", "content": "# good-verified\n"}),
+                tc("c2", "practice", {"arena": "B", "seconds": 240}),
+                tc("c3", "write", {"path": "player.py", "content": "# unverified-last-step\n"}),
+            ])
+            replies2 = iter([
+                {"report": {"outcome": "timeout", "progress": 8.57, "gains": {"drills": 4, "smelters": 1, "factories": 1, "power_gen": 89, "units": 8}, "requests": {"self": 100, "build": 50}, "accepted_actions": 50}},
+            ])
+
+            class FakeModel2:
+                def completion(self, messages, tools=None):
+                    return next(calls2)
+
+            def fake_prac2(dev, model, arena, duration, practices, st):
+                ver = st.version(dev.snapshot())
+                practices.append("p-" + ver[:6])
+                return {"version": ver, **next(replies2)}
+
+            with patch("lab.training.Worker", FakeWorker), patch("lab.training.workspace_call", fake_ws), \
+                 patch("lab.training.practice", fake_prac2), redirect_stdout(io.StringIO()):
+                files_fb, draft_fb = develop(store, FakeModel2(), r3, "standard", parent, "ctx", max_steps=3)
+            self.assertEqual(files_fb["player.py"], "# good-verified\n")
+            self.assertIn("fell back to last passing practice snapshot", draft_fb["submission"])
+
+            # Case 3: steps_left_now == 1 unverified submit is refused once, allowing practice on final step -> evaluates practiced tree!
+            r4, _ = store.begin("standard")
+            cur_state = {"files": dict(store.files(parent))}
+            seen4 = []
+            calls3 = iter([
+                tc("c1", "write", {"path": "player.py", "content": "# practiced-on-last-step\n"}),
+                tc("c2", "submit", {"hypothesis": "h", "change": "c", "expected": "e"}),  # steps_left_now=1 -> refused!
+                tc("c3", "practice", {"arena": "B", "seconds": 240}),  # step 3/3 verifies it cleanly!
+            ])
+            replies3 = iter([
+                {"report": {"outcome": "timeout", "progress": 8.57, "gains": {"drills": 4, "smelters": 1, "factories": 1, "power_gen": 89, "units": 8}, "requests": {"self": 100, "build": 50}, "accepted_actions": 50}},
+            ])
+
+            class FakeModel3:
+                def completion(self, messages, tools=None):
+                    seen4.append([dict(m) for m in messages])
+                    return next(calls3)
+
+            def fake_prac3(dev, model, arena, duration, practices, st):
+                ver = st.version(dev.snapshot())
+                practices.append("p-" + ver[:6])
+                return {"version": ver, **next(replies3)}
+
+            with patch("lab.training.Worker", FakeWorker), patch("lab.training.workspace_call", fake_ws), \
+                 patch("lab.training.practice", fake_prac3), redirect_stdout(io.StringIO()):
+                files4, draft4 = develop(store, FakeModel3(), r4, "standard", parent, "ctx", max_steps=3)
+            self.assertEqual(files4["player.py"], "# practiced-on-last-step\n")
+            fb_refused = json.loads(seen4[2][-1]["content"])
+            self.assertIn("refused unverified submit", fb_refused["result"]["error"])

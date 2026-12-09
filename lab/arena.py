@@ -42,7 +42,8 @@ def bounded_record(request, reply, timestamp, limit=9000):
 
 
 OBS_INTERVAL = {"self": 2.0}
-OBS_MAX_RECENT = {"area": 3, "packets": 2, "world": 2, "self": 16, "building": 16}
+OBS_MAX_RECENT = {"area": 3, "packets": 2, "world": 2, "self": 16, "building": 32, "units": 16}
+OBS_CHECKPOINT_INTERVAL = {"self": 20.0}
 
 
 class ObservationBuffer:
@@ -50,6 +51,8 @@ class ObservationBuffer:
     def __init__(self):
         self._seq = 0
         self._first = {}
+        self._checkpoints = {}
+        self._last_checkpoint = {}
         self._recent = {}
         self._last_seen = {}
 
@@ -72,6 +75,11 @@ class ObservationBuffer:
         self._seq += 1
         item = (self._seq, bounded_record(q, reply, elapsed, limit=limit))
         self._first.setdefault(op, item)
+        cp_interval = OBS_CHECKPOINT_INTERVAL.get(op)
+        if cp_interval is not None and elapsed >= cp_interval:
+            if elapsed - self._last_checkpoint.get(op, 0.0) >= cp_interval:
+                self._last_checkpoint[op] = elapsed
+                self._checkpoints.setdefault(op, []).append(item)
         bucket = self._recent.get(op)
         if bucket is None:
             bucket = deque(maxlen=OBS_MAX_RECENT.get(op, 8))
@@ -81,6 +89,9 @@ class ObservationBuffer:
 
     def lines(self):
         merged = dict(self._first.values())
+        for bucket in self._checkpoints.values():
+            for seq, line in bucket:
+                merged[seq] = line
         for bucket in self._recent.values():
             for seq, line in bucket:
                 merged[seq] = line
