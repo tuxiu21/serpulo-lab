@@ -55,7 +55,7 @@ Engineering approach:
 - Choose one concrete, testable bottleneck per round based on recent reports and practice diagnostics (e.g. working conveyors into core, power grid generation & node links, feeding smelters & unit factories, configuring unit production, commanding squads to destroy enemy defenses & cores, scaling up tech tiers). Inspect stalled buildings directly with building(x, y) during practice to verify power, items, config, and production progress.
 - Always test your final edits with practice across all eval_arenas before submitting, inspect stderr_tail / failed_actions / gains, fix bugs, and reserve steps to run sh build.sh and call submit cleanly.
 - Keep exploration brief (use game_spec for static vanilla catalog/block specs instead of overwriting player.py with throwaway probes; never leave a probe as player.py when steps run low). Prior candidates' file lists appear in recent_experiments and can be inspected with read_version; reusable generic notes/helpers (no map data) may be kept in /work.
-- Practice snapshots /work (not /tmp), builds and runs player.py in a separate container, and copies logs into /tmp/last-player.log (last 48 KB; print short one-line records to stderr), /tmp/last-actions.jsonl, and /tmp/last-observations.jsonl (keeps first + periodic 20s self checkpoints + recent entries per op so self polls do not evict area/building/units; entries >96 KB truncated to {t,op,request,truncated,prefix}). Keep one-off diagnostic files in /tmp.
+- Practice snapshots /work (not /tmp), builds and runs player.py in a separate container, and copies logs into /tmp/last-player.log (last 48 KB; print short one-line records to stderr), /tmp/last-actions.jsonl, and /tmp/last-observations.jsonl (keeps first + periodic mid-match checkpoints for self/units/buildings/monitored building + recent entries per op so self polls do not evict area/building/units; entries >96 KB truncated to {t,op,request,truncated,prefix}). Keep one-off diagnostic files in /tmp.
 Use the supplied native function tools one at a time. If this provider exposes text only,
 send one tool call per turn. To write source code, put WRITE and its path on the
 first line, then the complete literal file on subsequent lines. No JSON escaping or code fences
@@ -746,7 +746,7 @@ def initial_workspace_summary(parent_files):
     manifest = {name: {"lines": len(text.splitlines()), "bytes": len(text.encode())}
                 for name, text in sorted(parent_files.items())}
     inline = {}
-    budget = 80000
+    budget = 120000
     ordered = [n for n in ("build.sh", "player.py") if n in parent_files] + [
         n for n in sorted(parent_files) if n not in ("build.sh", "player.py")
     ]
@@ -786,14 +786,60 @@ def _detect_repeat_cycle(history, call_sig):
     return None
 
 
+def _normalize_template(text):
+    norm = re.sub(r"\d+", "<N>", str(text).strip())
+    return re.sub(r"[ \t]+", " ", norm)
+
+
 def _shell_template(call):
-    """Normalize numeric literals in shell commands to catch parametric decay loops."""
+    """Normalize standalone numeric literals in shell commands to catch consecutive parametric loops."""
     if call.get("tool") != "shell":
         return None
     cmd = str(call.get("command", "")).strip()
     if not cmd:
         return None
     return re.sub(r"\b\d+\b", "<N>", cmd)
+
+
+def _call_template(call, call_sig):
+    """Build a normalized signature for detecting periodic parametric tool-call loops (e.g. shell -> practice)."""
+    tool = call.get("tool")
+    if tool == "shell":
+        cmd = str(call.get("command", "")).strip()
+        return f"shell:{_normalize_template(cmd)}" if cmd else call_sig
+    if tool == "practice":
+        return f"practice:{call.get('arena')}"
+    if tool == "edit":
+        path = str(call.get("path", ""))
+        old = _normalize_template(call.get("old", ""))
+        new = _normalize_template(call.get("new", ""))
+        return f"edit:{path}:{old}=>{new}"
+    return call_sig
+
+
+def _detect_template_cycle(history, call_tmpl):
+    """Detect repeated periodic parametric cycles (periods 2-3, e.g. shell(N) -> practice -> shell(N-1) -> practice)."""
+    if call_tmpl is None:
+        return None
+    seq = history + [call_tmpl]
+    for period in (2, 3):
+        if len(seq) >= 3 * period + 1:
+            tail = seq[-(3 * period + 1):]
+            if (
+                all(s is not None for s in tail)
+                and len(set(tail[:period])) > 1
+                and all(tail[j] == tail[j - period] for j in range(period, len(tail)))
+            ):
+                return "block", period, 4
+        if len(seq) >= 2 * period + 1:
+            tail = seq[-(2 * period + 1):]
+            if (
+                all(s is not None for s in tail)
+                and len(set(tail[:period])) > 1
+                and all(tail[j] == tail[j - period] for j in range(period, len(tail)))
+            ):
+                return "warn", period, 3
+    return None
 
 
 def _trailing_streak(items, target):
@@ -1000,6 +1046,13 @@ def develop(store, model, number, profile, parent, context, max_steps):
         "recent_experiments": history, "practice_reference": context,
         "steps_available": max_steps,
     }
+    omitted_sources = [name for name in sorted(parent_files) if name not in inline_sources]
+    if omitted_sources:
+        init_payload["omitted_sources"] = omitted_sources
+        init_payload["omitted_sources_note"] = (
+            "These files exceeded the inline source budget and were omitted from 'sources'; "
+            "call read(path=...) if you need them."
+        )
     if baseline is not None:
         init_payload["incumbent_baseline"] = baseline
         if stagnant_total >= 3:
@@ -1086,7 +1139,9 @@ def develop(store, model, number, profile, parent, context, max_steps):
     candidate_snapshots = {}
     last_good_files = None
     call_history = []
+    template_history = []
     shell_templates = []
+    compact_budget = max(130000, len(messages[1]["content"]) + 50000)
     try:
         comp_params = inspect.signature(model.completion).parameters
         accepts_temp = "temperature" in comp_params or any(
@@ -1098,7 +1153,7 @@ def develop(store, model, number, profile, parent, context, max_steps):
     directory.mkdir(parents=True, exist_ok=True)
     with Worker(parent_files) as dev, (directory / "developer.jsonl").open("a") as trace:
         for i in range(max_steps):
-            compact_history(messages)
+            compact_history(messages, budget=compact_budget)
             if blocked_repeat_streak >= 1 and accepts_temp:
                 temp = 0.65 if blocked_repeat_streak == 1 else 0.85
                 response = model.completion(messages, tools=DEV_TOOLS, temperature=temp)
@@ -1114,7 +1169,9 @@ def develop(store, model, number, profile, parent, context, max_steps):
             messages.append(assistant)
             tool = None
             call_sig = None
+            call_tmpl = None
             repeat_info = None
+            template_cycle = None
             is_ro_dup = False
             shell_template_streak = 0
             practice_failed = False
@@ -1127,6 +1184,8 @@ def develop(store, model, number, profile, parent, context, max_steps):
                 call_sig = json.dumps(call, sort_keys=True, ensure_ascii=False)
                 repeat_info = _detect_repeat_cycle(call_history, call_sig)
                 call_history.append(call_sig)
+                call_tmpl = _call_template(call, call_sig)
+                template_cycle = _detect_template_cycle(template_history, call_tmpl)
                 tmpl = _shell_template(call)
                 shell_templates.append(tmpl)
                 shell_template_streak = _trailing_streak(shell_templates, tmpl)
@@ -1147,6 +1206,14 @@ def develop(store, model, number, profile, parent, context, max_steps):
                     raise ValueError(
                         f"blocked repeated {period}-step tool-call loop ({tool} repeating identical cycle); "
                         "stop repeating the same sequence and change your code or approach"
+                    )
+                if template_cycle and template_cycle[0] == "block":
+                    step_blocked = True
+                    _, t_period, _ = template_cycle
+                    raise ValueError(
+                        f"blocked repetitive {t_period}-step parametric tool-call loop ({tool} repeating nearly-identical "
+                        f"{t_period}-step cycle differing only in numbers); stop tweaking constants in a loop and change "
+                        "your approach, inspect logs, test another arena, or submit"
                     )
                 if shell_template_streak >= 5:
                     step_blocked = True
@@ -1640,6 +1707,7 @@ def develop(store, model, number, profile, parent, context, max_steps):
                 if call_sig is None:
                     call_history.append(None)
                     shell_templates.append(None)
+                    template_history.append(None)
                 if tool == "shell" and not step_blocked:
                     shell_error_streak += 1
                     shell_no_edit_streak += 1
@@ -1648,6 +1716,8 @@ def develop(store, model, number, profile, parent, context, max_steps):
                     same_shell_out_streak = 0
                 result = {"error": str(error)[:3500]}
                 print(f"  development feedback: {str(error)[:240]}", flush=True)
+            if call_sig is not None and not step_blocked:
+                template_history.append(call_tmpl)
             if step_blocked:
                 blocked_repeat_streak += 1
             else:
@@ -1669,6 +1739,12 @@ def develop(store, model, number, profile, parent, context, max_steps):
                 else:
                     warnings.append(f"Repeated identical {period}-step tool-call loop (2 cycles in a row). "
                                     "Change your code or approach instead of repeating the same cycle.")
+            if template_cycle and template_cycle[0] == "warn" and not step_blocked and not (repeat_info and repeat_info[0] == "warn"):
+                _, t_period, t_count = template_cycle
+                warnings.append(
+                    f"Repeated nearly-identical {t_period}-step tool-call cycle ({t_count}x, differing only in numbers). "
+                    "Stop tweaking constants in a loop—inspect logs, change your approach, test another arena, or submit."
+                )
             if shell_template_streak == 4 and not step_blocked:
                 warnings.append(
                     "4 consecutive nearly-identical shell commands (differing only in numbers); "

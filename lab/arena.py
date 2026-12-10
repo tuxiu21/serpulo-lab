@@ -44,7 +44,8 @@ def bounded_record(request, reply, timestamp, limit=9000):
 
 OBS_INTERVAL = {"self": 2.0}
 OBS_MAX_RECENT = {"area": 3, "packets": 2, "world": 2, "self": 16, "building": 32, "units": 16}
-OBS_CHECKPOINT_INTERVAL = {"self": 20.0}
+OBS_CHECKPOINT_INTERVAL = {"self": 20.0, "units": 30.0, "buildings": 45.0, "building": 60.0}
+OBS_MAX_CHECKPOINTS = {"building": 64}
 
 
 class ObservationBuffer:
@@ -56,6 +57,7 @@ class ObservationBuffer:
         self._last_checkpoint = {}
         self._recent = {}
         self._last_seen = {}
+        self._seen_counts = {}
 
     @staticmethod
     def _throttle_key(q):
@@ -73,14 +75,22 @@ class ObservationBuffer:
         if now - self._last_seen.get(key, -1e9) < interval:
             return False
         self._last_seen[key] = now
+        seen_count = self._seen_counts.get(key, 0) + 1
+        self._seen_counts[key] = seen_count
         self._seq += 1
         item = (self._seq, bounded_record(q, reply, elapsed, limit=limit))
         self._first.setdefault(op, item)
         cp_interval = OBS_CHECKPOINT_INTERVAL.get(op)
-        if cp_interval is not None and elapsed >= cp_interval:
-            if elapsed - self._last_checkpoint.get(op, 0.0) >= cp_interval:
-                self._last_checkpoint[op] = elapsed
-                self._checkpoints.setdefault(op, []).append(item)
+        if cp_interval is not None and elapsed >= cp_interval and (op != "building" or seen_count >= 2):
+            cp_key = key if op == "building" else op
+            if elapsed - self._last_checkpoint.get(cp_key, 0.0) >= cp_interval:
+                self._last_checkpoint[cp_key] = elapsed
+                cp_bucket = self._checkpoints.get(op)
+                if cp_bucket is None:
+                    max_cp = OBS_MAX_CHECKPOINTS.get(op)
+                    cp_bucket = deque(maxlen=max_cp) if max_cp is not None else []
+                    self._checkpoints[op] = cp_bucket
+                cp_bucket.append(item)
         bucket = self._recent.get(op)
         if bucket is None:
             bucket = deque(maxlen=OBS_MAX_RECENT.get(op, 8))

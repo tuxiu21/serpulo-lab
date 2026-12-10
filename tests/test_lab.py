@@ -1178,6 +1178,55 @@ class ObservationBufferTests(unittest.TestCase):
         self.assertEqual(selfs[-1]["t"], 120.0)
         self.assertAlmostEqual(selfs[-1]["t"] - selfs[-2]["t"], 2.0)
 
+    def test_periodic_mid_match_checkpoints_for_units_buildings_and_monitored_building(self):
+        buf = ObservationBuffer()
+        # Initial observations near t=0.
+        buf.record({"op": "units", "limit": 64}, {"total": 1}, now=1.0, elapsed=1.0)
+        buf.record({"op": "buildings", "team": "enemy"}, {"total": 0}, now=2.0, elapsed=2.0)
+        buf.record({"op": "building", "x": 71, "y": 23}, {"block": "ground-factory", "t": 10}, now=10.0, elapsed=10.0)
+        buf.record({"op": "building", "x": 66, "y": 25}, {"block": "silicon-smelter", "t": 10}, now=10.2, elapsed=10.2)
+
+        # Simulate a 480s match with frequent polls of units, buildings, and two monitored buildings,
+        # plus 100 one-off conveyor scans at t=100.5 that must NOT pollute checkpoints.
+        for t in range(15, 481, 3):
+            ft = float(t)
+            buf.record({"op": "units", "limit": 64}, {"t": t}, now=ft, elapsed=ft)
+            if t % 9 == 0:
+                buf.record({"op": "buildings", "team": "enemy"}, {"t": t}, now=ft, elapsed=ft)
+            buf.record({"op": "building", "x": 71, "y": 23}, {"block": "ground-factory", "t": t}, now=ft, elapsed=ft)
+            buf.record({"op": "building", "x": 66, "y": 25}, {"block": "silicon-smelter", "t": t}, now=ft + 0.1, elapsed=ft + 0.1)
+            if t == 102:
+                for k in range(100):
+                    buf.record({"op": "building", "x": 200 + k, "y": 50}, {"block": "conveyor"}, now=102.5, elapsed=102.5)
+
+        entries = [json.loads(line) for line in buf.lines()]
+        times = [e["t"] for e in entries]
+        self.assertEqual(times, sorted(times))
+
+        units = [e for e in entries if e["request"]["op"] == "units"]
+        unit_ts = [e["t"] for e in units]
+        self.assertEqual(unit_ts[0], 1.0)
+        # Mid-match 30s checkpoints survived instead of jumping straight from t=1 to t=435.
+        for cp in (30.0, 120.0, 240.0, 360.0):
+            self.assertIn(cp, unit_ts)
+
+        blds_list = [e for e in entries if e["request"]["op"] == "buildings"]
+        blds_ts = [e["t"] for e in blds_list]
+        self.assertEqual(blds_ts[0], 2.0)
+        self.assertTrue(any(45.0 <= t <= 60.0 for t in blds_ts))
+        self.assertTrue(any(180.0 <= t <= 240.0 for t in blds_ts))
+
+        b_fac = [e["t"] for e in entries if e["request"]["op"] == "building" and e["request"]["x"] == 71]
+        b_sml = [e["t"] for e in entries if e["request"]["op"] == "building" and e["request"]["x"] == 66]
+        b_scans = [e for e in entries if e["request"]["op"] == "building" and e["request"]["x"] >= 200]
+        # Both monitored buildings retained mid-match 60s checkpoints across the 480s run.
+        for ts in (b_fac, b_sml):
+            self.assertTrue(any(55.0 <= t <= 70.0 for t in ts), ts)
+            self.assertTrue(any(175.0 <= t <= 200.0 for t in ts), ts)
+            self.assertTrue(any(295.0 <= t <= 320.0 for t in ts), ts)
+        # One-off conveyor scans (seen_count == 1) were evicted from recent and never entered checkpoints.
+        self.assertEqual(len(b_scans), 0)
+
 
 class ArenaStartupTests(unittest.TestCase):
     def test_join_player_uses_startup_budget_for_bridge_calls(self):
@@ -3202,3 +3251,138 @@ class RegressionGuardAndRestoreTests(unittest.TestCase):
             self.assertEqual(fb10["result"], "ok\n")
             fb12 = json.loads(seen_msgs[12][-1]["content"])
             self.assertEqual(fb12["result"], ascii_map)
+
+    def test_120kb_inline_budget_omitted_sources_and_parametric_cycle_guard(self):
+        from lab.training import _call_template, _detect_template_cycle, initial_workspace_summary
+
+        # 1. 90 kB champion (larger than old 80 kB cap, e.g. R143 86.2 kB) fits completely inline.
+        med_files = {
+            "build.sh": "true\n",
+            "player.py": "a" * 20000,
+            "tools/feed.py": "f" * 40000,
+            "tools/production.py": "p" * 15000,
+            "tools/scan.py": "s" * 10000,
+            "tools/state.py": "t" * 5000,
+        }
+        _, med_inline = initial_workspace_summary(med_files)
+        self.assertEqual(set(med_inline.keys()), set(med_files.keys()))
+
+        # 2. >120 kB champion omits overflow files and exposes omitted_sources + omitted_sources_note in init_payload.
+        huge_files = {
+            "build.sh": "true\n",
+            "player.py": "a" * 25000,
+            "tools/alpha.py": "x" * 50000,
+            "tools/beta.py": "y" * 40000,
+            "tools/scan.py": "s" * 12000,
+            "tools/state.py": "t" * 4000,
+        }
+        _, huge_inline = initial_workspace_summary(huge_files)
+        # 5 + 25000 + 50000 + 40000 = 115005 -> tools/scan.py (12000) skipped, tools/state.py (4000) still fits!
+        self.assertNotIn("tools/scan.py", huge_inline)
+        self.assertIn("tools/state.py", huge_inline)
+
+        # 3. _detect_template_cycle catches period-2/3 parametric cycles without colliding with period-1 or read ranges.
+        self.assertIsNone(_detect_template_cycle(["A", "A", "A", "A"], "A"))
+        self.assertEqual(_detect_template_cycle(["T", "P", "T", "P"], "T"), ("warn", 2, 3))
+        self.assertEqual(_detect_template_cycle(["T", "P", "T", "P", "T", "P"], "T"), ("block", 2, 4))
+        self.assertEqual(_detect_template_cycle(["A", "B", "C", "A", "B", "C"], "A"), ("warn", 3, 3))
+        self.assertEqual(_detect_template_cycle(["A", "B", "C", "A", "B", "C", "A", "B", "C"], "A"), ("block", 3, 4))
+        t1 = _call_template({"tool": "shell", "command": "if d > 7:\n    best = p\n# 0c0)"}, "s1")
+        t2 = _call_template({"tool": "shell", "command": "if d > 4:\n  best = p\n# 0c0000)"}, "s2")
+        self.assertEqual(t1, t2)
+        r1 = _call_template({"tool": "read", "path": "player.py", "start_line": 1, "end_line": 50}, "r1")
+        r2 = _call_template({"tool": "read", "path": "player.py", "start_line": 51, "end_line": 100}, "r2")
+        self.assertNotEqual(r1, r2)
+
+        # 4. End-to-end develop(): R143-style shell(decay N) -> practice(A) warns on cycle 3, blocks on cycle 4,
+        #    keeps blocking stubborn retries (bumping temperature 0.65 -> 0.85), and recovers cleanly on new action.
+        with tempfile.TemporaryDirectory() as temp, patch("lab.state.DATA", Path(temp)), patch("lab.training.DATA", Path(temp)):
+            store = Store()
+            self.addCleanup(store.db.close)
+            parent = store.version(huge_files)
+            round_id, _ = store.begin("standard")
+            cur_state = {"files": dict(huge_files)}
+            seen_temps = []
+            seen_msgs = []
+            shell_runs = []
+
+            class FakeWorker:
+                def __init__(self, files, **kw):
+                    pass
+                def __enter__(self):
+                    return self
+                def __exit__(self, *exc):
+                    pass
+                def snapshot(self):
+                    return dict(cur_state["files"])
+                def build(self):
+                    pass
+
+            def tc(cid, name, args):
+                return {"tool_calls": [{"id": cid, "function": {"name": name, "arguments": json.dumps(args)}}]}
+
+            def patch_cmd(thresh, zeros, spaces):
+                return f"python3 -c 'limit={thresh}; {' ' * spaces}x=1 # 0c{zeros}'"
+
+            calls = iter([
+                # Cycle 1
+                tc("c1", "shell", {"command": patch_cmd(10, "0", 4)}),
+                tc("c2", "practice", {"arena": "A", "seconds": 240}),
+                # Cycle 2
+                tc("c3", "shell", {"command": patch_cmd(7, "00", 3)}),
+                tc("c4", "practice", {"arena": "A", "seconds": 240}),
+                # Cycle 3 -> warns on S5!
+                tc("c5", "shell", {"command": patch_cmd(5, "000", 2)}),
+                tc("c6", "practice", {"arena": "A", "seconds": 240}),
+                # Cycle 4 -> BLOCKED on S7! (temp next = 0.65)
+                tc("c7", "shell", {"command": patch_cmd(4, "0000", 1)}),
+                # Stubborn retry with new number -> STILL BLOCKED on S8! (temp next = 0.85)
+                tc("c8", "shell", {"command": patch_cmd(3, "00000", 1)}),
+                # Breaks out via practice(B, 240) -> succeeds, resets temp to 0.35!
+                tc("c9", "practice", {"arena": "B", "seconds": 240}),
+                # Clean submit
+                tc("c10", "submit", {"hypothesis": "h", "change": "c", "expected": "e"}),
+            ])
+
+            class TempModel:
+                def completion(self, messages, tools=None, temperature=0.35):
+                    seen_temps.append(temperature)
+                    seen_msgs.append([dict(m) for m in messages])
+                    return next(calls)
+
+            def fake_ws(dev, call):
+                shell_runs.append(call["command"])
+                cur_state["files"]["player.py"] = cur_state["files"]["player.py"] + f"\n# {len(shell_runs)}"
+                return "ok\n"
+
+            def fake_practice(dev, model, alias, duration, practices, st):
+                ver = st.version(dev.snapshot())
+                practices.append(f"p-{len(practices)}")
+                return {
+                    "version": ver,
+                    "report": {
+                        "outcome": "timeout", "progress": 8.8, "duration": float(duration),
+                        "accepted_actions": 50, "gains": {"drills": 4, "units": 2},
+                    },
+                }
+
+            with patch("lab.training.Worker", FakeWorker), patch("lab.training.workspace_call", fake_ws), \
+                 patch("lab.training.practice", fake_practice), redirect_stdout(io.StringIO()):
+                files, _ = develop(store, TempModel(), round_id, "standard", parent, "ctx", max_steps=12)
+
+            init_payload = json.loads(seen_msgs[0][1]["content"])
+            self.assertEqual(init_payload["omitted_sources"], ["tools/scan.py"])
+            self.assertIn("omitted_sources_note", init_payload)
+            # Only the first 3 shell patches ran; S7 and S8 were blocked before workspace_call!
+            self.assertEqual(len(shell_runs), 3)
+            self.assertIn("# 3", files["player.py"])
+            self.assertNotIn("# 4", files["player.py"])
+            # S5 warned on 3rd parametric cycle; S7 & S8 blocked on 4th cycle and retry.
+            fb5 = json.loads(seen_msgs[5][-1]["content"])
+            self.assertIn("Repeated nearly-identical 2-step tool-call cycle", fb5.get("warning", ""))
+            fb7 = json.loads(seen_msgs[7][-1]["content"])
+            self.assertIn("blocked repetitive 2-step parametric tool-call loop", fb7["result"]["error"])
+            fb8 = json.loads(seen_msgs[8][-1]["content"])
+            self.assertIn("blocked repetitive 2-step parametric tool-call loop", fb8["result"]["error"])
+            # Temperature escalated after S7 (0.65) and S8 (0.85), then reset on S10 (0.35) after S9 practice(B).
+            self.assertEqual(seen_temps, [0.35, 0.35, 0.35, 0.35, 0.35, 0.35, 0.35, 0.65, 0.85, 0.35])
