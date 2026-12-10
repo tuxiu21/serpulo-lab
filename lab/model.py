@@ -80,9 +80,9 @@ class Model:
             self.token, self.expiry = token["access_token"], now + token["expires_in"]
             return self.token
 
-    def completion(self, messages, max_tokens=8192, timeout=180, tools=None):
+    def completion(self, messages, max_tokens=8192, timeout=180, tools=None, temperature=0.35):
         deadline = time.monotonic() + timeout
-        payload = {"model": self.model, "messages": messages, "temperature": 0.35, "max_tokens": max_tokens}
+        payload = {"model": self.model, "messages": messages, "temperature": temperature, "max_tokens": max_tokens}
         with self._lock:
             use_tools = bool(tools and self.native_tools)
         if use_tools:

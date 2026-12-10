@@ -432,9 +432,9 @@ class DeveloperTests(unittest.TestCase):
 
             self.assertEqual(files["player.py"], "# working policy\n")
             self.assertEqual(draft["hypothesis"], "h")
-            # bad_shell only ran twice (c1, c2); c3 was blocked before workspace_call.
+            # bad_shell only ran once (c1); c2 (2x) and c3 (3x) were both blocked before workspace_call.
             bad_runs = [c for c in ws_calls if c == {"tool": "shell", **bad_shell}]
-            self.assertEqual(len(bad_runs), 2)
+            self.assertEqual(len(bad_runs), 1)
             # probe_shell only ran twice (c4, c6); c8 was blocked by period-2 cycle guard.
             probe_runs = [c for c in ws_calls if c == {"tool": "shell", **probe_shell}]
             self.assertEqual(len(probe_runs), 2)
@@ -442,7 +442,8 @@ class DeveloperTests(unittest.TestCase):
             self.assertEqual(len(practice_calls), 3)
 
             fb2 = json.loads(seen_messages[2][-1]["content"])
-            self.assertIn("Repeated identical shell call (2x in a row)", fb2.get("warning", ""))
+            self.assertIn("blocked repeated identical shell call (2x in a row)", fb2["result"]["error"])
+            self.assertNotIn("Repeated identical shell call", fb2.get("warning", ""))
             fb3 = json.loads(seen_messages[3][-1]["content"])
             self.assertIn("blocked repeated identical shell call (3x in a row)", fb3["result"]["error"])
             fb7 = json.loads(seen_messages[7][-1]["content"])
@@ -696,8 +697,8 @@ class DeveloperTests(unittest.TestCase):
                 with self.assertRaises(CandidateError) as ctx:
                     develop(store, FakeModel(), r1, "standard", parent, "ctx", max_steps=17)
             self.assertIn("stuck in repeated blocked tool-call loop", str(ctx.exception))
-            # 2 initial + 2 unblocked repeats + 6 blocked repeats = 10 calls (aborted 7 steps early!)
-            self.assertEqual(model_calls, 10)
+            # 2 initial + 1 unblocked shell + 6 blocked repeats = 9 calls (aborted 8 steps early!)
+            self.assertEqual(model_calls, 9)
 
         # Case 2: stuck loop AFTER a passing playable policy -> aborts early and falls back to last_good_files.
         with tempfile.TemporaryDirectory() as temp, patch("lab.state.DATA", Path(temp)), patch("lab.training.DATA", Path(temp)):
@@ -754,7 +755,7 @@ class DeveloperTests(unittest.TestCase):
                 files, draft = develop(store, FakeModel2(), r2, "standard", parent, "ctx", max_steps=18)
             self.assertEqual(files, good_files)
             self.assertIn("aborted stuck repeat loop", draft["submission"])
-            self.assertEqual(model_calls, 11)
+            self.assertEqual(model_calls, 10)
 
     def test_parametric_shell_loop_guard_large_observations_and_interrupted_history_filter(self):
         self.assertEqual(_shell_template({"tool": "shell", "command": "print(s[0:400])"}), "print(s[<N>:<N>])")
@@ -3066,3 +3067,138 @@ class RegressionGuardAndRestoreTests(unittest.TestCase):
                  patch("lab.training.practice", fake_prac_gain), redirect_stdout(io.StringIO()):
                 gain_files, _ = develop(store, FakeModelGain(), r6, "standard", parent, "ctx", max_steps=10)
             self.assertEqual(gain_files["player.py"], "# r128-a-gain\n")
+
+    def test_ro_2x_block_identical_shell_output_dedup_adaptive_temp_and_sample_timeout(self):
+        from lab.arena import Arena
+        from lab.model import Model
+
+        # 1. Model.completion passes requested temperature into JSON payload.
+        sent_payloads = []
+        def fake_post(url, data, headers, timeout, opener=None):
+            sent_payloads.append(json.loads(data.decode()))
+            return {"choices": [{"message": {"role": "assistant", "content": "ok"}}], "usage": {"prompt_tokens": 1, "completion_tokens": 1}}
+
+        with patch.dict("os.environ", {"SERPULO_LLM_API_KEY": "k", "SERPULO_LLM_ENDPOINT": "http://x", "SERPULO_LLM_MODEL": "m"}), \
+             patch("lab.model.post", fake_post):
+            mdl = Model()
+            mdl.completion([{"role": "user", "content": "hi"}])
+            mdl.completion([{"role": "user", "content": "hi"}], temperature=0.85)
+        self.assertAlmostEqual(sent_payloads[0]["temperature"], 0.35)
+        self.assertAlmostEqual(sent_payloads[1]["temperature"], 0.85)
+
+        # 2. Arena.sample defaults to 20s timeout and honors explicit timeout.
+        arena = Arena("A", Path("/tmp"))
+        fake_server = Mock()
+        seen_waits = []
+        def fake_line(wait):
+            seen_waits.append(wait)
+            return None
+        fake_server.line.side_effect = fake_line
+        arena.server = fake_server
+        with self.assertRaises(LabError):
+            arena.sample()
+        self.assertTrue(seen_waits and 18.0 <= seen_waits[0] <= 20.5)
+
+        # 3. End-to-end develop():
+        #    - 2x identical shell/read/game_spec is blocked immediately (never runs twice),
+        #    - blocked_repeat_streak bumps temperature 0.35 -> 0.65 -> 0.85 -> 0.35 on recovery,
+        #    - rewritten shell scripts producing identical >=80-char output omit body on 2x and block on 3x,
+        #    - short (<80-char) shell outputs and workspace-mutating shell commands are NOT deduplicated/blocked.
+        ascii_map = "\n".join(f"{y:2d} sss...B......sssssss..." for y in range(25))
+        self.assertGreaterEqual(len(ascii_map), 80)
+
+        with tempfile.TemporaryDirectory() as temp, patch("lab.state.DATA", Path(temp)), patch("lab.training.DATA", Path(temp)):
+            store = Store()
+            self.addCleanup(store.db.close)
+            r1, parent = store.begin("standard")
+            cur_state = {"files": dict(store.files(parent))}
+            seen_temps = []
+            seen_msgs = []
+            ws_runs = []
+
+            class FakeWorker:
+                def __init__(self, files, **kw):
+                    pass
+                def __enter__(self):
+                    return self
+                def __exit__(self, *exc):
+                    pass
+                def snapshot(self):
+                    return dict(cur_state["files"])
+                def build(self):
+                    pass
+
+            def tc(cid, name, args):
+                return {"tool_calls": [{"id": cid, "function": {"name": name, "arguments": json.dumps(args)}}]}
+
+            calls = iter([
+                # S1-S3: identical shell call -> S1 runs, S2 blocked (temp next=0.65), S3 blocked (temp next=0.85)
+                tc("c1", "shell", {"command": "echo map1"}),
+                tc("c2", "shell", {"command": "echo map1"}),
+                tc("c3", "shell", {"command": "echo map1"}),
+                # S4: rewritten script returning SAME 600B ascii_map -> omitted on 2x + warning (temp next resets to default)
+                tc("c4", "shell", {"command": "echo map2"}),
+                # S5: 3rd rewritten script returning SAME 600B ascii_map -> blocked! (temp next=0.65)
+                tc("c5", "shell", {"command": "echo map3"}),
+                # S6: game_spec -> ok (resets temp to default & shell output streak)
+                tc("c6", "game_spec", {"query": "units"}),
+                # S7: identical game_spec -> blocked immediately at 2x! (temp next=0.65)
+                tc("c7", "game_spec", {"query": "units"}),
+                # S8-S10: 3 short (<80B) identical-output shell edits -> never deduplicated or blocked!
+                tc("c8", "shell", {"command": "echo ok1"}),
+                tc("c9", "shell", {"command": "echo ok2"}),
+                tc("c10", "shell", {"command": "echo ok3"}),
+                # S11-S12: workspace-mutating shell commands returning identical >=80B test output -> never blocked!
+                tc("c11", "shell", {"command": "edit_and_test_1"}),
+                tc("c12", "shell", {"command": "edit_and_test_2"}),
+                # S13-S14: submit (soft unverified guard on S13, override on S14)
+                tc("c13", "submit", {"hypothesis": "h", "change": "c", "expected": "e"}),
+                tc("c14", "submit", {"hypothesis": "h", "change": "c", "expected": "e"}),
+            ])
+
+            class TempAwareModel:
+                def completion(self, messages, tools=None, temperature=0.35):
+                    seen_temps.append(temperature)
+                    seen_msgs.append([dict(m) for m in messages])
+                    return next(calls)
+
+            def fake_ws(dev, call):
+                ws_runs.append(call)
+                cmd = call.get("command", "")
+                if cmd.startswith("echo map"):
+                    return ascii_map
+                if cmd.startswith("echo ok"):
+                    return "ok\n"
+                if cmd.startswith("edit_and_test_"):
+                    cur_state["files"]["player.py"] = f"# {cmd}\n"
+                    return ascii_map
+                return "ok\n"
+
+            with patch("lab.training.Worker", FakeWorker), patch("lab.training.workspace_call", fake_ws), \
+                 redirect_stdout(io.StringIO()):
+                files, _ = develop(store, TempAwareModel(), r1, "standard", parent, "ctx", max_steps=16)
+
+            self.assertEqual(files["player.py"], "# edit_and_test_2\n")
+            # echo map1 ran only ONCE (S1); S2 & S3 were blocked before workspace_call!
+            self.assertEqual(sum(1 for c in ws_runs if c.get("command") == "echo map1"), 1)
+            # Adaptive temperature schedule:
+            # S1=0.35 (init), S2=0.35 (after S1 ok), S3=0.65 (after S2 blk1), S4=0.85 (after S3 blk2),
+            # S5=0.35 (after S4 non-blocked omit), S6=0.65 (after S5 blk1), S7=0.35 (after S6 ok),
+            # S8=0.65 (after S7 game_spec 2x blk1), S9=0.35 (after S8 ok)
+            self.assertEqual(seen_temps[:9], [0.35, 0.35, 0.65, 0.85, 0.35, 0.65, 0.35, 0.65, 0.35])
+            # Check S2 blocked 2x shell, S4 omitted identical output + warned, S5 blocked 3x identical output, S7 blocked 2x game_spec.
+            fb2 = json.loads(seen_msgs[2][-1]["content"])
+            self.assertIn("blocked repeated identical shell call (2x in a row)", fb2["result"]["error"])
+            fb4 = json.loads(seen_msgs[4][-1]["content"])
+            self.assertIn("identical", fb4["result"])
+            self.assertIn("omitted", fb4["result"])
+            self.assertIn("2 consecutive shell commands produced identical output", fb4.get("warning", ""))
+            fb5 = json.loads(seen_msgs[5][-1]["content"])
+            self.assertIn("blocked repetitive shell output (3x consecutive shell calls", fb5["result"]["error"])
+            fb7 = json.loads(seen_msgs[7][-1]["content"])
+            self.assertIn("blocked repeated identical game_spec call (2x in a row)", fb7["result"]["error"])
+            # Short outputs (S8-S10) and workspace-mutating shells (S11-S12) returned full output without omission/blocking.
+            fb10 = json.loads(seen_msgs[10][-1]["content"])
+            self.assertEqual(fb10["result"], "ok\n")
+            fb12 = json.loads(seen_msgs[12][-1]["content"])
+            self.assertEqual(fb12["result"], ascii_map)

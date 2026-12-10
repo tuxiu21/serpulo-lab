@@ -1,5 +1,6 @@
 import concurrent.futures
 import functools
+import inspect
 import json
 import re
 import threading
@@ -1078,18 +1079,31 @@ def develop(store, model, number, profile, parent, context, max_steps):
     shell_no_edit_streak = 0
     shell_error_streak = 0
     read_only_streak = 0
+    last_shell_output = None
+    same_shell_out_streak = 0
     last_workspace_ver = parent
     stuck_abort = False
     candidate_snapshots = {}
     last_good_files = None
     call_history = []
     shell_templates = []
+    try:
+        comp_params = inspect.signature(model.completion).parameters
+        accepts_temp = "temperature" in comp_params or any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in comp_params.values()
+        )
+    except (TypeError, ValueError):
+        accepts_temp = False
     directory = DATA / "rounds" / str(number)
     directory.mkdir(parents=True, exist_ok=True)
     with Worker(parent_files) as dev, (directory / "developer.jsonl").open("a") as trace:
         for i in range(max_steps):
             compact_history(messages)
-            response = model.completion(messages, tools=DEV_TOOLS)
+            if blocked_repeat_streak >= 1 and accepts_temp:
+                temp = 0.65 if blocked_repeat_streak == 1 else 0.85
+                response = model.completion(messages, tools=DEV_TOOLS, temperature=temp)
+            else:
+                response = model.completion(messages, tools=DEV_TOOLS)
             native = (response.get("tool_calls") or [None])[0]
             assistant = {"role": "assistant", "content": response.get("content") or ""}
             if native:
@@ -1101,6 +1115,7 @@ def develop(store, model, number, profile, parent, context, max_steps):
             tool = None
             call_sig = None
             repeat_info = None
+            is_ro_dup = False
             shell_template_streak = 0
             practice_failed = False
             step_blocked = False
@@ -1115,7 +1130,13 @@ def develop(store, model, number, profile, parent, context, max_steps):
                 tmpl = _shell_template(call)
                 shell_templates.append(tmpl)
                 shell_template_streak = _trailing_streak(shell_templates, tmpl)
-                if repeat_info and repeat_info[0] == "block":
+                is_ro_dup = (
+                    tool in READ_ONLY_TOOLS
+                    and repeat_info is not None
+                    and repeat_info[0] == "warn"
+                    and repeat_info[1] == 1
+                )
+                if (repeat_info and repeat_info[0] == "block") or is_ro_dup:
                     step_blocked = True
                     _, period, count = repeat_info
                     if period == 1:
@@ -1157,7 +1178,13 @@ def develop(store, model, number, profile, parent, context, max_steps):
                         shell_error_streak = 0
                         shell_no_edit_streak += 1
                         read_only_streak += 1
-                        if shell_no_edit_streak >= 8 or read_only_streak >= 8:
+                        norm_out = result.strip() if isinstance(result, str) else ""
+                        workspace_changed = False
+                        if (
+                            shell_no_edit_streak >= 8
+                            or read_only_streak >= 8
+                            or (len(norm_out) >= 80 and norm_out == last_shell_output)
+                        ):
                             try:
                                 cur_snap_ver = source_id(dev.snapshot())
                             except (CandidateError, ValueError):
@@ -1166,24 +1193,56 @@ def develop(store, model, number, profile, parent, context, max_steps):
                                 last_workspace_ver = cur_snap_ver
                                 shell_no_edit_streak = 0
                                 read_only_streak = 0
+                                workspace_changed = True
+                        if workspace_changed or len(norm_out) < 80:
+                            last_shell_output = None
+                            same_shell_out_streak = 0
+                        elif norm_out == last_shell_output:
+                            same_shell_out_streak += 1
+                            if same_shell_out_streak >= 3:
+                                step_blocked = True
+                                raise ValueError(
+                                    f"blocked repetitive shell output ({same_shell_out_streak}x consecutive shell calls "
+                                    f"returned identical {len(norm_out)}-char output); stop re-querying the same data "
+                                    "and edit code, run practice, or submit"
+                                )
+                            result = (
+                                f"[identical {len(norm_out)}-char output to previous shell call omitted; "
+                                "stop re-querying the same data]"
+                            )
+                            practice_warnings.append(
+                                "2 consecutive shell commands produced identical output; do not rewrite scripts "
+                                "to re-dump the same data—edit code, inspect something new, or run practice."
+                            )
+                        else:
+                            last_shell_output = norm_out
+                            same_shell_out_streak = 1
                     elif tool == "read":
                         shell_no_edit_streak = 0
                         shell_error_streak = 0
+                        last_shell_output = None
+                        same_shell_out_streak = 0
                         read_only_streak += 1
                     else:
                         shell_no_edit_streak = 0
                         shell_error_streak = 0
                         read_only_streak = 0
+                        last_shell_output = None
+                        same_shell_out_streak = 0
                         if tool in ("edit", "write", "delete"):
                             last_workspace_ver = None
                 elif tool == "game_spec":
                     shell_no_edit_streak = 0
                     shell_error_streak = 0
+                    last_shell_output = None
+                    same_shell_out_streak = 0
                     result = lookup_game_spec(call.get("query", "catalog"))
                     read_only_streak += 1
                 elif tool == "read_version":
                     shell_no_edit_streak = 0
                     shell_error_streak = 0
+                    last_shell_output = None
+                    same_shell_out_streak = 0
                     if not isinstance(call.get("version"), str) or not isinstance(call.get("path"), str) or not call["path"]:
                         raise ValueError("read_version requires 'version' and 'path' string arguments")
                     if call["version"] not in allowed_versions:
@@ -1198,6 +1257,8 @@ def develop(store, model, number, profile, parent, context, max_steps):
                     shell_no_edit_streak = 0
                     shell_error_streak = 0
                     read_only_streak = 0
+                    last_shell_output = None
+                    same_shell_out_streak = 0
                     restore_path = call.get("path")
                     result = restore_champion_files(dev, parent_files, path=restore_path)
                     regression_streak = 0
@@ -1213,6 +1274,8 @@ def develop(store, model, number, profile, parent, context, max_steps):
                     shell_no_edit_streak = 0
                     shell_error_streak = 0
                     read_only_streak = 0
+                    last_shell_output = None
+                    same_shell_out_streak = 0
                     if call.get("arena") not in TRAINING:
                         raise ValueError("practice arenas: A, B")
                     duration = max(10, min(600, int(call.get("seconds", 35))))
@@ -1437,6 +1500,8 @@ def develop(store, model, number, profile, parent, context, max_steps):
                     shell_no_edit_streak = 0
                     shell_error_streak = 0
                     read_only_streak = 0
+                    last_shell_output = None
+                    same_shell_out_streak = 0
                     if any(call.get(k) is None for k in ("hypothesis", "change", "expected")):
                         raise ValueError("submit requires 'hypothesis', 'change', and 'expected' string arguments")
                     summary = {k: str(call[k])[:1400] for k in ("hypothesis", "change", "expected")}
@@ -1579,6 +1644,8 @@ def develop(store, model, number, profile, parent, context, max_steps):
                     shell_error_streak += 1
                     shell_no_edit_streak += 1
                     read_only_streak += 1
+                    last_shell_output = None
+                    same_shell_out_streak = 0
                 result = {"error": str(error)[:3500]}
                 print(f"  development feedback: {str(error)[:240]}", flush=True)
             if step_blocked:
@@ -1594,7 +1661,7 @@ def develop(store, model, number, profile, parent, context, max_steps):
             if tool == "practice" and isinstance(result, dict) and result.get("note"):
                 warnings.append(result["note"])
             warnings.extend(practice_warnings)
-            if repeat_info and repeat_info[0] == "warn":
+            if repeat_info and repeat_info[0] == "warn" and not is_ro_dup:
                 _, period, _ = repeat_info
                 if period == 1:
                     warnings.append(f"Repeated identical {tool} call (2x in a row). "

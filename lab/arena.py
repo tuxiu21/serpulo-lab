@@ -255,9 +255,9 @@ class Arena:
                 break
         return self.kick_reason
 
-    def sample(self):
+    def sample(self, timeout=20):
         self.server.send(f'js "{self.marker}DATA "+{SAMPLE}')
-        end = time.monotonic() + 10
+        end = time.monotonic() + timeout
         while time.monotonic() < end:
             line = self.server.line(end - time.monotonic())
             if line is None:
