@@ -259,6 +259,8 @@ def restore_champion_files(dev, parent_files, path=None):
 def workspace_call(dev, call):
     tool = call["tool"]
     if tool == "read":
+        if not isinstance(call.get("path"), str) or not call["path"]:
+            raise ValueError("read requires 'path' string argument")
         path = source_path(call["path"])
         start = str(int(call["start_line"])) if call.get("start_line") is not None else ""
         end = str(int(call["end_line"])) if call.get("end_line") is not None else ""
@@ -266,24 +268,30 @@ def workspace_call(dev, call):
             return dev.exec(["python3", "-IS", "-c", READ_SCRIPT, path, start, end], limit=24_000)
         return dev.exec(["cat", "--", path], limit=24_000)
     elif tool == "edit":
+        if not all(isinstance(call.get(k), str) for k in ("path", "old", "new")) or not call["path"]:
+            raise ValueError("edit requires 'path', 'old', and 'new' string arguments")
         path = source_path(call["path"])
         old, new = call["old"], call["new"]
-        if not isinstance(old, str) or not isinstance(new, str):
-            raise ValueError("old and new must be strings")
         if any(m in old or m in new for m in COMPACT_MARKERS):
             raise ValueError("refused to edit with compaction placeholder text; call read(path=...) to inspect the actual file first")
         return dev.exec(["python3", "-IS", "-c", EDIT_SCRIPT],
                         json.dumps({"path": path, "old": old, "new": new}, ensure_ascii=False))
     elif tool == "write":
+        if not isinstance(call.get("path"), str) or not call["path"] or not isinstance(call.get("content"), str):
+            raise ValueError("write requires 'path' and 'content' string arguments")
         path = source_path(call["path"])
-        if not isinstance(call["content"], str) or len(call["content"].encode()) > 160000:
+        if len(call["content"].encode()) > 160000:
             raise ValueError("invalid source size")
         if any(m in call["content"] for m in COMPACT_MARKERS):
             raise ValueError("refused to write compaction placeholder text; call read(path=...) to inspect the actual file first, then write real code")
         return dev.exec(["python3", "-IS", "-c", WRITE_SCRIPT, path], call["content"]).strip()
     elif tool == "delete":
+        if not isinstance(call.get("path"), str) or not call["path"]:
+            raise ValueError("delete requires 'path' string argument")
         return dev.exec(["rm", "--", source_path(call["path"])])
     elif tool == "shell":
+        if call.get("command") is None:
+            raise ValueError("shell requires 'command' string argument")
         return dev.exec(["sh", "-c", str(call["command"])], timeout=35)
     raise ValueError("unknown workspace tool")
 
@@ -553,8 +561,12 @@ def _incumbent_at_duration(samples_list, duration):
     if not reps:
         return None
     achieved = [m for m in SCORED_MILESTONES if sum(_milestone_value(r, m) > 0 for r in reps) * 2 > len(reps)]
+    progs = [float(r.get("progress", 0.0)) for r in reps]
     return {
-        "mean_progress": round(sum(float(r.get("progress", 0.0)) for r in reps) / len(reps), 3),
+        "games": len(reps),
+        "mean_progress": round(sum(progs) / len(progs), 3),
+        "min_progress": round(min(progs), 3),
+        "max_progress": round(max(progs), 3),
         "achieved_milestones": achieved,
     }
 
@@ -575,15 +587,19 @@ def _incumbent_baseline(rows, parent, exclude_round):
             for k, v in (g.get("gains") or {}).items():
                 if v and v > max_gains.get(k, 0):
                     max_gains[k] = v
-        arenas[arena] = {
+        progs = [float(g.get("progress", 0) or 0) for g in games]
+        arena_info = {
             "games": len(games),
             "wins": sum(g.get("outcome") == "win" for g in games),
             "losses": sum(g.get("outcome") == "loss" for g in games),
-            "mean_progress": round(sum(g.get("progress", 0) for g in games) / len(games), 3),
+            "mean_progress": round(sum(progs) / len(progs), 3),
             "achieved_milestones": achieved,
             "missing_milestones": missing,
             "max_gains": max_gains,
         }
+        if len(progs) >= 2 and max(progs) > min(progs):
+            arena_info["progress_range"] = [round(min(progs), 3), round(max(progs), 3)]
+        arenas[arena] = arena_info
     out = {
         "from_round": round_id,
         "mean_progress": side_summary.get("mean_progress"),
@@ -940,8 +956,6 @@ def develop(store, model, number, profile, parent, context, max_steps):
             if loaded:
                 incumbent_samples[arena] = loaded
     history = []
-    stagnant_evals = []
-    stagnant_streak_open = True
     allowed_versions = {parent}
     for row in recent_rows:
         if row["id"] == number:
@@ -960,19 +974,23 @@ def develop(store, model, number, profile, parent, context, max_steps):
             if store.has_version(row["candidate"]):
                 entry["files"] = sorted(store.files(row["candidate"]).keys())
         history.append(entry)
-        if stagnant_streak_open and row["status"] != "interrupted":
-            md = entry.get("milestone_delta")
-            if (
-                row["parent"] == parent
-                and row["status"] == "rejected"
-                and isinstance(md, dict)
-                and (md.get("vs_incumbent") or 0) <= 0
-            ):
-                stagnant_evals.append(entry)
-            else:
-                stagnant_streak_open = False
         if len(history) >= 6:
             break
+    stagnant_total = 0
+    stagnant_dev_only = 0
+    stagnant_evals = []
+    for row in recent_rows:
+        if row["id"] == number or row["status"] == "interrupted":
+            continue
+        if row["parent"] != parent or row["status"] != "rejected":
+            break
+        stagnant_total += 1
+        ev = row["detail"].get("training")
+        if ev:
+            md = _experiment_delta(ev) or {}
+            stagnant_evals.append({"training": ev, "milestone_delta": md})
+        else:
+            stagnant_dev_only += 1
     manifest, inline_sources = initial_workspace_summary(parent_files)
     eval_arenas, eval_seconds, _ = PROFILES.get(profile, (TRAINING, 480, 2))
     init_payload = {
@@ -983,29 +1001,63 @@ def develop(store, model, number, profile, parent, context, max_steps):
     }
     if baseline is not None:
         init_payload["incumbent_baseline"] = baseline
-        if len(stagnant_evals) >= 3:
-            best_recent = max(
-                ((e.get("training") or {}).get("candidate") or {}).get("mean_progress", 0)
-                for e in stagnant_evals
-            )
-            any_new_ms = any((e.get("milestone_delta") or {}).get("new_milestones") for e in stagnant_evals)
-            if not any_new_ms:
+        if stagnant_total >= 3:
+            if not stagnant_evals:
                 init_payload["stagnation_note"] = (
-                    f"Last {len(stagnant_evals)} evaluated rounds on champion {parent[:10]} unlocked 0 new milestones "
-                    f"(best mean_progress {best_recent} vs incumbent {baseline['mean_progress']}); do not repeat their "
-                    "rejected hypotheses or rewrite working modules from scratch—target a missing milestone from "
-                    "incumbent_baseline, inspect live building() state in practice if needed, and make small verified "
-                    "edits (use restore_champion if an edit regresses)."
+                    f"Last {stagnant_total} rounds on champion {parent[:10]} ended in development without a passing "
+                    "candidate (unchanged or regressed in practice). Avoid large rewrites—make one small, verified edit "
+                    "targeting a missing milestone from incumbent_baseline and use restore_champion immediately if a "
+                    "practice regresses."
                 )
             else:
-                init_payload["stagnation_note"] = (
-                    f"Last {len(stagnant_evals)} evaluated rounds on champion {parent[:10]} were rejected "
-                    f"(best mean_progress {best_recent} vs incumbent {baseline['mean_progress']}); some unlocked "
-                    "partial milestones on one arena yet still lost mean_progress due to regressions or intermittent "
-                    "collapses across evaluation games. Do not repeat their rejected hypotheses—diagnose why existing "
-                    "milestones fail intermittently across runs, verify reliability on every eval_arena, and make "
-                    "small targeted edits (use restore_champion if an edit regresses)."
+                deltas = [
+                    float((e.get("milestone_delta") or {}).get("vs_incumbent") or 0.0)
+                    for e in stagnant_evals
+                ]
+                best_delta = max(deltas)
+                best_recent = max(
+                    ((e.get("training") or {}).get("candidate") or {}).get("mean_progress", 0)
+                    for e in stagnant_evals
                 )
+                any_new_ms = any((e.get("milestone_delta") or {}).get("new_milestones") for e in stagnant_evals)
+                if not any_new_ms:
+                    if stagnant_dev_only == 0:
+                        lead = (
+                            f"Last {len(stagnant_evals)} evaluated rounds on champion {parent[:10]} unlocked 0 new milestones "
+                            f"(best matched delta {best_delta:+.3f}, best mean_progress {best_recent} vs incumbent {baseline['mean_progress']})"
+                        )
+                    else:
+                        lead = (
+                            f"Last {stagnant_total} rounds on champion {parent[:10]} were rejected "
+                            f"({len(stagnant_evals)} evaluated with 0 new milestones, {stagnant_dev_only} ended in "
+                            f"development without a valid candidate; best matched delta {best_delta:+.3f}, best "
+                            f"mean_progress {best_recent} vs incumbent {baseline['mean_progress']})"
+                        )
+                    init_payload["stagnation_note"] = (
+                        f"{lead}; do not repeat their rejected hypotheses, rely on within-noise "
+                        "practice fluctuations, or rewrite working modules from scratch—target a different missing "
+                        "milestone (or higher unit/damage output) from incumbent_baseline, inspect live building() "
+                        "state in practice if needed, and make small verified edits (use restore_champion if an edit regresses)."
+                    )
+                else:
+                    if stagnant_dev_only == 0:
+                        lead = (
+                            f"Last {len(stagnant_evals)} evaluated rounds on champion {parent[:10]} were rejected "
+                            f"(best matched delta {best_delta:+.3f}, best mean_progress {best_recent} vs incumbent {baseline['mean_progress']})"
+                        )
+                    else:
+                        lead = (
+                            f"Last {stagnant_total} rounds on champion {parent[:10]} were rejected "
+                            f"({len(stagnant_evals)} evaluated, {stagnant_dev_only} ended in development without a "
+                            f"valid candidate; best matched delta {best_delta:+.3f}, best mean_progress {best_recent} "
+                            f"vs incumbent {baseline['mean_progress']})"
+                        )
+                    init_payload["stagnation_note"] = (
+                        f"{lead}; some unlocked partial milestones on one arena yet still failed "
+                        "matched comparison due to regressions or intermittent collapses across evaluation games. Do not "
+                        "repeat their rejected hypotheses—diagnose why existing milestones fail intermittently across runs, "
+                        "verify reliability on every eval_arena, and make small targeted edits (use restore_champion if an edit regresses)."
+                    )
     messages = [
         {"role": "system", "content": SYSTEM + "\n" + PROTOCOL},
         {"role": "user", "content": json.dumps(init_payload, ensure_ascii=False)},
@@ -1132,9 +1184,15 @@ def develop(store, model, number, profile, parent, context, max_steps):
                 elif tool == "read_version":
                     shell_no_edit_streak = 0
                     shell_error_streak = 0
+                    if not isinstance(call.get("version"), str) or not isinstance(call.get("path"), str) or not call["path"]:
+                        raise ValueError("read_version requires 'version' and 'path' string arguments")
                     if call["version"] not in allowed_versions:
                         raise ValueError("choose a recent candidate or incumbent")
-                    result = store.files(call["version"])[source_path(call["path"])][:16000]
+                    ver_files = store.files(call["version"])
+                    req_path = source_path(call["path"])
+                    if req_path not in ver_files:
+                        raise ValueError(f"{req_path} not found in version {call['version'][:10]}")
+                    result = ver_files[req_path][:16000]
                     read_only_streak += 1
                 elif tool == "restore_champion":
                     shell_no_edit_streak = 0
@@ -1155,7 +1213,7 @@ def develop(store, model, number, profile, parent, context, max_steps):
                     shell_no_edit_streak = 0
                     shell_error_streak = 0
                     read_only_streak = 0
-                    if call["arena"] not in TRAINING:
+                    if call.get("arena") not in TRAINING:
                         raise ValueError("practice arenas: A, B")
                     duration = max(10, min(600, int(call.get("seconds", 35))))
                     cur_ver = source_id(dev.snapshot())
@@ -1211,9 +1269,18 @@ def develop(store, model, number, profile, parent, context, max_steps):
                             if at_t is not None:
                                 missed_at_t = [m for m in at_t["achieved_milestones"] if _milestone_value(report, m) <= 0]
                                 delta["incumbent_at_practice_seconds"] = at_t["mean_progress"]
+                                if at_t.get("games", 0) >= 2 and at_t["max_progress"] > at_t["min_progress"]:
+                                    delta["incumbent_at_practice_seconds_range"] = [at_t["min_progress"], at_t["max_progress"]]
                                 delta["incumbent_not_seen_at_practice_seconds"] = missed_at_t
                             if result["version"] == parent:
                                 delta["is_incumbent"] = True
+                            else:
+                                inc_prac_cur = incumbent_practices.get(call["arena"])
+                                if inc_prac_cur is not None:
+                                    delta["same_round_incumbent_practice"] = {
+                                        "seconds": inc_prac_cur[0],
+                                        "progress": inc_prac_cur[1],
+                                    }
                             result["baseline_delta"] = delta
                         if result["version"] == parent:
                             prev_inc = incumbent_practices.get(call["arena"])
@@ -1226,10 +1293,14 @@ def develop(store, model, number, profile, parent, context, max_steps):
                             missed_expected = not_yet_hit
                             time_matched_prog_drop = False
                             beat_by_inc_drop = False
+                            beat_inc_at_t = False
+                            same_round_inc_prog = None
                             if result["version"] != parent:
                                 modified_practiced_arenas.add(call["arena"])
+                                inc_prac = incumbent_practices.get(call["arena"])
+                                if inc_prac is not None and duration <= inc_prac[0]:
+                                    same_round_inc_prog = float(inc_prac[1])
                                 if arena_base:
-                                    inc_prac = incumbent_practices.get(call["arena"])
                                     beat_by_inc_prac = (
                                         inc_prac is not None and duration >= inc_prac[0] and prog < inc_prac[1]
                                     )
@@ -1289,10 +1360,10 @@ def develop(store, model, number, profile, parent, context, max_steps):
                                         practice_warnings.append(msg)
                                     elif duration >= 120:
                                         regression_streak = 0
-                                    beat_inc_at_t = (
-                                        (at_t is not None and prog > at_t["mean_progress"] + 0.05)
-                                        or (inc_prac is not None and duration <= inc_prac[0] and prog > inc_prac[1] + 0.05)
-                                    )
+                                    inc_ceiling = float(at_t["max_progress"]) if at_t is not None else None
+                                    if same_round_inc_prog is not None:
+                                        inc_ceiling = same_round_inc_prog if inc_ceiling is None else max(inc_ceiling, same_round_inc_prog)
+                                    beat_inc_at_t = inc_ceiling is not None and prog > inc_ceiling + 0.05
                                     if duration >= 120:
                                         if unlocked or beat_inc_at_t:
                                             no_new_milestone_practices = 0
@@ -1306,6 +1377,8 @@ def develop(store, model, number, profile, parent, context, max_steps):
                                                     f"{arena_base['mean_progress']}—target a missing milestone and use building() "
                                                     "to diagnose stalled blocks."
                                                 )
+                                elif same_round_inc_prog is not None:
+                                    beat_inc_at_t = prog > same_round_inc_prog + 0.05
                                 version_practices.setdefault(result["version"], []).append({
                                     "arena": call["arena"],
                                     "seconds": duration,
@@ -1314,6 +1387,10 @@ def develop(store, model, number, profile, parent, context, max_steps):
                                     "not_yet_hit": not_yet_hit,
                                     "missed_expected": missed_expected,
                                     "incumbent_at_t": at_t["mean_progress"] if at_t is not None else None,
+                                    "incumbent_at_t_min": at_t["min_progress"] if at_t is not None else None,
+                                    "incumbent_at_t_max": at_t["max_progress"] if at_t is not None else None,
+                                    "same_round_inc_prog": same_round_inc_prog,
+                                    "beat_inc_at_t": beat_inc_at_t,
                                     "incumbent_mean": float(arena_base["mean_progress"]) if arena_base else None,
                                     "time_matched_prog_drop": time_matched_prog_drop,
                                     "beat_by_inc_drop": beat_by_inc_drop,
@@ -1360,6 +1437,8 @@ def develop(store, model, number, profile, parent, context, max_steps):
                     shell_no_edit_streak = 0
                     shell_error_streak = 0
                     read_only_streak = 0
+                    if any(call.get(k) is None for k in ("hypothesis", "change", "expected")):
+                        raise ValueError("submit requires 'hypothesis', 'change', and 'expected' string arguments")
                     summary = {k: str(call[k])[:1400] for k in ("hypothesis", "change", "expected")}
                     check_general(summary)
                     files = candidate_source(dev, parent_files)
@@ -1432,6 +1511,38 @@ def develop(store, model, number, profile, parent, context, max_steps):
                                     f"arena {missing_arenas[0]} to verify cross-map generalization before submitting "
                                     "(or call submit again to override)."
                                 )
+                        latest_by_arena = {p["arena"]: p for p in cur_pracs}
+                        all_no_gain = bool(latest_by_arena) and all(
+                            p["seconds"] >= 120
+                            and not p.get("unlocked")
+                            and (p.get("incumbent_at_t") is not None or p.get("same_round_inc_prog") is not None)
+                            and not p.get("beat_inc_at_t")
+                            for p in latest_by_arena.values()
+                        )
+                        if all_no_gain:
+                            details = []
+                            for arena in sorted(latest_by_arena):
+                                p = latest_by_arena[arena]
+                                parts = []
+                                if p.get("incumbent_at_t") is not None:
+                                    rng = ""
+                                    if (
+                                        p.get("incumbent_at_t_min") is not None
+                                        and p.get("incumbent_at_t_max") is not None
+                                        and p["incumbent_at_t_max"] > p["incumbent_at_t_min"]
+                                    ):
+                                        rng = f" [range {p['incumbent_at_t_min']}..{p['incumbent_at_t_max']}]"
+                                    parts.append(f"incumbent {p['incumbent_at_t']}{rng}")
+                                if p.get("same_round_inc_prog") is not None:
+                                    parts.append(f"same-round {p['same_round_inc_prog']}")
+                                details.append(f"{arena}@{p['seconds']}s: {p['progress']} vs {', '.join(parts)}")
+                            warned_submit_checks.add(submit_key)
+                            raise ValueError(
+                                f"refused no-gain submit: source {cur_id[:10]} unlocked 0 new milestones and did not "
+                                f"exceed the incumbent's time-matched range on any practiced arena ({'; '.join(details)}). "
+                                "Target a missing milestone, verify with a longer/repeat practice if the gain appears "
+                                "later or via cross-run reliability, or call submit again to override."
+                            )
                     elif steps_left_now == 0:
                         if not cur_pracs and (regression_streak >= 1 or last_good_files is not None):
                             reason = (
