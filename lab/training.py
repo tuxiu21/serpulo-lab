@@ -55,7 +55,7 @@ Engineering approach:
 - Choose one concrete, testable bottleneck per round based on recent reports and practice diagnostics (e.g. working conveyors into core, power grid generation & node links, feeding smelters & unit factories, configuring unit production, commanding squads to destroy enemy defenses & cores, scaling up tech tiers). Inspect stalled buildings directly with building(x, y) during practice to verify power, items, config, and production progress.
 - Always test your final edits with practice across all eval_arenas before submitting, inspect stderr_tail / failed_actions / gains, fix bugs, and reserve steps to run sh build.sh and call submit cleanly.
 - Keep exploration brief (use game_spec for static vanilla catalog/block specs instead of overwriting player.py with throwaway probes; never leave a probe as player.py when steps run low). Prior candidates' file lists appear in recent_experiments and can be inspected with read_version; reusable generic notes/helpers (no map data) may be kept in /work.
-- Practice snapshots /work (not /tmp), builds and runs player.py in a separate container, and copies logs into /tmp/last-player.log (last 48 KB; print short one-line records to stderr), /tmp/last-actions.jsonl, and /tmp/last-observations.jsonl (keeps first + periodic mid-match checkpoints for self/units/buildings/monitored building + recent entries per op so self polls do not evict area/building/units; entries >96 KB truncated to {t,op,request,truncated,prefix}). Keep one-off diagnostic files in /tmp.
+- Practice snapshots /work (not /tmp), builds and runs player.py in a separate container, and copies logs into /tmp/last-player.log (up to 256 KB; print short one-line records to stderr), /tmp/last-actions.jsonl (up to 512 KB), and /tmp/last-observations.jsonl (up to 512 KB; keeps first + periodic mid-match checkpoints for self/units/buildings/monitored building + recent entries per op so self polls do not evict area/building/units; entries >96 KB truncated to {t,op,request,truncated,prefix}; any truncated log file is reported in truncated_logs). Keep one-off diagnostic files in /tmp.
 Use the supplied native function tools one at a time. If this provider exposes text only,
 send one tool call per turn. To write source code, put WRITE and its path on the
 first line, then the complete literal file on subsequent lines. No JSON escaping or code fences
@@ -378,10 +378,11 @@ def practice(dev, model, alias, duration, practices, store):
     directory = DATA / "matches" / match_id
     feedback = {"report": result, "version": version}
     tails = {}
+    truncated_logs = {}
     for source, destination, max_bytes in (
-        ("trace.jsonl", "last-actions.jsonl", 48000),
+        ("trace.jsonl", "last-actions.jsonl", 512000),
         ("observations.jsonl", "last-observations.jsonl", 512000),
-        ("player.log", "last-player.log", 48000),
+        ("player.log", "last-player.log", 256000),
     ):
         path = directory / source
         tail = b""
@@ -393,6 +394,7 @@ def practice(dev, model, alias, duration, practices, store):
                     raw = file.read(max_bytes)
                     nl = raw.find(b"\n")
                     tail = raw[nl + 1:] if 0 <= nl < len(raw) - 1 else raw
+                    truncated_logs[source] = f"kept last {len(tail)} of {size} bytes"
                 else:
                     tail = file.read(max_bytes)
         text = tail.decode(errors="replace")
@@ -400,6 +402,8 @@ def practice(dev, model, alias, duration, practices, store):
         target = "/tmp/" + destination
         dev.exec(["sh", "-c", 'cat > "$1"', "sh", target], text)
         feedback[source] = target
+    if truncated_logs:
+        feedback["truncated_logs"] = truncated_logs
     plog = tails.get("player.log", "")
     if plog.strip():
         feedback["stderr_tail"] = plog[-2400:]
@@ -598,6 +602,10 @@ def _incumbent_baseline(rows, parent, exclude_round):
             "missing_milestones": missing,
             "max_gains": max_gains,
         }
+        for dmg_key in ("enemy_base_damage", "enemy_core_damage"):
+            max_dmg = max((float(g.get(dmg_key, 0.0) or 0.0) for g in games), default=0.0)
+            if max_dmg > 0:
+                arena_info[f"max_{dmg_key}"] = round(max_dmg, 4)
         if len(progs) >= 2 and max(progs) > min(progs):
             arena_info["progress_range"] = [round(min(progs), 3), round(max(progs), 3)]
         arenas[arena] = arena_info
@@ -862,6 +870,11 @@ def _is_practice_regression(p):
         if prog >= float(at_t) + 0.5:
             return False
         if p["seconds"] >= 90 and p.get("missed_expected"):
+            if (
+                set(p["missed_expected"]) <= {"enemy_base_damage", "enemy_core_damage"}
+                and prog >= float(at_t) - 0.15
+            ):
+                return False
             if not p["unlocked"]:
                 return True
             if p["seconds"] >= 120 and prog < float(at_t) - 1.0:
@@ -1438,19 +1451,36 @@ def develop(store, model, number, profile, parent, context, max_steps):
                                         inc_prac is not None and duration >= inc_prac[0] and prog < inc_prac[1] - 0.15
                                     )
                                     clear_prog_gain = at_t is not None and prog >= at_t["mean_progress"] + 0.5
+                                    ref_prog = at_t["mean_progress"] if at_t is not None else float(arena_base["mean_progress"])
+                                    net_gain_with_unlock = bool(unlocked and prog >= ref_prog and not beat_by_inc_prac)
                                     if at_t is not None:
                                         missed_expected = missed_at_t
+                                        tiny_damage_noise = (
+                                            bool(missed_expected)
+                                            and set(missed_expected) <= {"enemy_base_damage", "enemy_core_damage"}
+                                            and prog >= at_t["mean_progress"] - 0.15
+                                        )
                                         time_matched_prog_drop = (duration >= 120 and prog < at_t["mean_progress"] - 0.15)
                                         severe_regression = (
-                                            (bool(missed_expected and duration >= 90) and not clear_prog_gain)
+                                            (
+                                                bool(missed_expected and duration >= 90)
+                                                and not clear_prog_gain
+                                                and not net_gain_with_unlock
+                                                and not tiny_damage_noise
+                                            )
                                             or time_matched_prog_drop
                                             or beat_by_inc_prac
                                         )
                                     else:
                                         missed_expected = not_yet_hit
-                                        severe_regression = bool(
-                                            not_yet_hit and (duration >= 180 or (duration >= 120 and len(not_yet_hit) >= 2))
-                                        ) or beat_by_inc_prac
+                                        severe_regression = (
+                                            bool(
+                                                not_yet_hit
+                                                and (duration >= 180 or (duration >= 120 and len(not_yet_hit) >= 2))
+                                                and not net_gain_with_unlock
+                                            )
+                                            or beat_by_inc_prac
+                                        )
                                     if severe_regression:
                                         regression_streak += 1
                                         if missed_expected and at_t is not None:
@@ -1490,6 +1520,12 @@ def develop(store, model, number, profile, parent, context, max_steps):
                                         practice_warnings.append(msg)
                                     elif duration >= 120:
                                         regression_streak = 0
+                                    if not severe_regression and net_gain_with_unlock and missed_expected and duration >= 90:
+                                        practice_warnings.append(
+                                            f"Practice on arena {call['arena']} ({duration}s) unlocked {unlocked} and beat incumbent "
+                                            f"({report.get('progress')} vs {ref_prog}), but missed incumbent milestone(s) {missed_expected}; "
+                                            "recovering them would add even more margin."
+                                        )
                                     inc_ceiling = float(at_t["max_progress"]) if at_t is not None else None
                                     if same_round_inc_prog is not None:
                                         inc_ceiling = same_round_inc_prog if inc_ceiling is None else max(inc_ceiling, same_round_inc_prog)

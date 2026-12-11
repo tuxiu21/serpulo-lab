@@ -172,11 +172,11 @@ class DeveloperTests(unittest.TestCase):
             self.assertEqual(received[response["player.log"]], "own diagnostic")
             self.assertEqual(received[response["observations.jsonl"]], '{"op":"self"}\n')
 
-    def test_practice_preserves_single_line_player_log_over_48kb(self):
+    def test_practice_preserves_single_line_player_log_over_cap(self):
         with tempfile.TemporaryDirectory() as temp, patch("lab.training.DATA", Path(temp)):
             match = Path(temp) / "matches" / "longlog"
             match.mkdir(parents=True)
-            body = "A" * 60000 + "TAIL_END\n"
+            body = "A" * 270000 + "TAIL_END\n"
             (match / "player.log").write_text(body)
             dev, ids = Mock(), []
             dev.snapshot.return_value = {"player.py": "pass", "build.sh": "true"}
@@ -187,8 +187,9 @@ class DeveloperTests(unittest.TestCase):
                 response = practice(dev, None, "A", 10, ids, store)
             self.assertIn("TAIL_END", response.get("stderr_tail", ""))
             self.assertIn("/tmp/last-player.log", response.get("stderr_truncated", ""))
+            self.assertIn("player.log", response.get("truncated_logs", {}))
             received = {args[0][-1]: args[1] for args, _ in dev.exec.call_args_list}
-            self.assertEqual(len(received[response["player.log"]]), 48000)
+            self.assertEqual(len(received[response["player.log"]]), 256000)
             self.assertTrue(received[response["player.log"]].endswith("TAIL_END\n"))
 
     def test_develop_history_files_warnings_duplicate_practice_and_failed_fallback(self):
@@ -3386,3 +3387,207 @@ class RegressionGuardAndRestoreTests(unittest.TestCase):
             self.assertIn("blocked repetitive 2-step parametric tool-call loop", fb8["result"]["error"])
             # Temperature escalated after S7 (0.65) and S8 (0.85), then reset on S10 (0.35) after S9 practice(B).
             self.assertEqual(seen_temps, [0.35, 0.35, 0.35, 0.35, 0.35, 0.35, 0.35, 0.65, 0.85, 0.35])
+
+    def test_practice_log_caps_truncation_notice_damage_baseline_and_regression_tuning(self):
+        from lab.training import _is_practice_regression, practice as run_practice
+
+        # 1. practice() preserves full 180 KB trace.jsonl (including early failed_actions) and flags truncated_logs when exceeded.
+        with tempfile.TemporaryDirectory() as temp, patch("lab.state.DATA", Path(temp)), patch("lab.training.DATA", Path(temp)):
+            store = Store()
+            self.addCleanup(store.db.close)
+            match_id = "m-big-trace"
+            mdir = Path(temp) / "matches" / match_id
+            mdir.mkdir(parents=True)
+            early_err = json.dumps({"t": 4.16, "request": {"op": "build", "x": 1, "y": 2}, "reply": {"error": "invalid placement"}})
+            ok_line = json.dumps({"t": 200.0, "request": {"op": "deposit", "x": 1, "y": 2}, "reply": {"accepted": True}})
+            # ~180 KB trace.jsonl (> old 48 KB cap, < new 512 KB cap) + ~300 KB player.log (> new 256 KB cap).
+            trace_lines = [early_err] + [ok_line] * 1800
+            (mdir / "trace.jsonl").write_text("\n".join(trace_lines) + "\n")
+            (mdir / "observations.jsonl").write_text('{"t":1.0,"request":{"op":"self"},"reply":{}}\n')
+            (mdir / "player.log").write_text(("log-line-0123456789\n") * 15000)
+
+            copied = {}
+            dev = Mock()
+            dev.snapshot.return_value = {"build.sh": "true\n", "player.py": "pass\n"}
+            def fake_exec(cmd, text=""):
+                copied[cmd[-1]] = text
+                return ""
+            dev.exec.side_effect = fake_exec
+
+            fake_report = {"id": match_id, "outcome": "timeout", "progress": 9.3, "gains": {"units": 8}}
+            practices = []
+            with patch("lab.training.play", return_value=fake_report):
+                fb = run_practice(dev, None, "B", 480, practices, store)
+
+            self.assertIn("invalid placement", copied["/tmp/last-actions.jsonl"])
+            self.assertEqual(len(fb["failed_actions"]), 1)
+            self.assertEqual(fb["failed_actions"][0]["t"], 4.16)
+            self.assertIn("truncated_logs", fb)
+            self.assertNotIn("trace.jsonl", fb["truncated_logs"])
+            self.assertIn("player.log", fb["truncated_logs"])
+            self.assertIn("kept last", fb["truncated_logs"]["player.log"])
+
+        # 2. _is_practice_regression ignores tiny sub-0.15 fractional enemy_damage noise, but still catches real damage drops.
+        self.assertFalse(_is_practice_regression({
+            "seconds": 480, "progress": 9.07, "incumbent_at_t": 9.086,
+            "missed_expected": ["enemy_base_damage"], "unlocked": [], "not_yet_hit": ["enemy_base_damage"],
+        }))
+        self.assertTrue(_is_practice_regression({
+            "seconds": 480, "progress": 9.07, "incumbent_at_t": 14.07,
+            "missed_expected": ["enemy_base_damage"], "unlocked": [], "not_yet_hit": ["enemy_base_damage"],
+        }))
+
+        # 3. End-to-end develop():
+        #    (a) R152 S30->S33 pattern: unlocking enemy_base_damage & beating incumbent (9.288 vs 9.07) while missing graphite
+        #        emits constructive margin hint without bumping regression_streak, so a following dip does not push restore_champion.
+        #    (b) R153 pattern: incumbent_baseline exposes max_enemy_base_damage; tiny 0.0006 enemy_base_damage noise on B (9.07 vs 9.086)
+        #        does NOT warn or hard-block submit when A improves.
+        with tempfile.TemporaryDirectory() as temp, patch("lab.state.DATA", Path(temp)), patch("lab.training.DATA", Path(temp)):
+            store = Store()
+            self.addCleanup(store.db.close)
+            matches_dir = Path(temp) / "matches"
+
+            def write_match(mid, arena, samples):
+                d = matches_dir / mid
+                d.mkdir(parents=True, exist_ok=True)
+                rep = summarize(samples, "timeout")
+                (d / "samples.json").write_text(json.dumps(samples))
+                (d / "result.json").write_text(json.dumps({
+                    "arena": arena, "purpose": "comparison", "wave": 1, "duration": samples[-1]["t"],
+                    "requests": {"self": 100, "build": 50}, "accepted_actions": 50, "action_errors": [],
+                    **rep,
+                }))
+                return rep
+
+            base0 = {"t": 0.0, "enemy_hp": 1000, "enemy_base_hp": 100000, "drills": 0, "smelters": 0, "factories": 0, "reconstructors": 0, "power_gen": 0, "units": 0, "heavy": 0, "silicon": 0, "graphite": 0, "titanium": 0, "lead": 0, "copper": 0, "wave": 1}
+            inc_a = [base0, {**base0, "t": 480.0, "drills": 8, "smelters": 1, "factories": 1, "power_gen": 29, "silicon": 180, "graphite": 1, "units": 2}]
+            inc_b_r151 = [base0, {**base0, "t": 480.0, "drills": 4, "smelters": 1, "factories": 1, "power_gen": 125, "graphite": 18, "units": 8}]
+            r1, parent = store.begin("standard")
+            c1 = store.version({"build.sh": "true\n", "player.py": "# prev\n"})
+            ra = write_match("m1-a", "A", inc_a)
+            rb = write_match("m1-b", "B", inc_b_r151)
+            store.stage(r1, c1, {})
+            store.finish(r1, "rejected", {
+                "training": {
+                    "incumbent": {"games": 2, "wins": 0, "losses": 0, "mean_progress": round((ra["progress"] + rb["progress"]) / 2, 3)},
+                    "candidate": {"games": 2, "wins": 0, "losses": 0, "mean_progress": round((ra["progress"] + rb["progress"]) / 2, 3)},
+                    "matches": (["m1-a", "m1-b"], ["m1-a", "m1-b"]),
+                },
+            })
+
+            class FakeWorker:
+                def __init__(self, files, **kw):
+                    pass
+                def __enter__(self):
+                    return self
+                def __exit__(self, *exc):
+                    pass
+                def snapshot(self):
+                    return dict(cur_state["files"])
+                def build(self):
+                    pass
+
+            def tc(cid, name, args):
+                return {"tool_calls": [{"id": cid, "function": {"name": name, "arguments": json.dumps(args)}}]}
+
+            r2, _ = store.begin("standard")
+            cur_state = {"files": dict(store.files(parent))}
+            seen = []
+            calls = iter([
+                tc("a1", "write", {"path": "player.py", "content": "# r152-s30\n"}),
+                tc("a2", "practice", {"arena": "B", "seconds": 480}),  # 9.288 (ebd=0.0287, gr=0) -> beat incumbent!
+                tc("a3", "write", {"path": "player.py", "content": "# r152-s33\n"}),
+                tc("a4", "practice", {"arena": "B", "seconds": 480}),  # 8.686 (ebd=0.0046, gr=0) -> streak=1, NOT 2!
+                tc("a5", "write", {"path": "player.py", "content": "# r152-s35\n"}),
+                tc("a6", "practice", {"arena": "B", "seconds": 480}),  # 9.345 (ebd=0.011, gr=18)
+                tc("a7", "practice", {"arena": "A", "seconds": 480}),  # 8.785
+                tc("a8", "submit", {"hypothesis": "h", "change": "c", "expected": "e"}),
+            ])
+            replies = iter([
+                {"report": {"outcome": "timeout", "progress": 9.288, "enemy_base_damage": 0.0287, "gains": {"drills": 3, "smelters": 1, "factories": 1, "power_gen": 132, "units": 8, "graphite": 0}, "requests": {"self": 100, "build": 50}, "accepted_actions": 50}},
+                {"report": {"outcome": "timeout", "progress": 8.686, "enemy_base_damage": 0.0046, "gains": {"drills": 4, "smelters": 1, "factories": 1, "power_gen": 170, "units": 8, "graphite": 0}, "requests": {"self": 100, "build": 50}, "accepted_actions": 50}},
+                {"report": {"outcome": "timeout", "progress": 9.345, "enemy_base_damage": 0.011, "gains": {"drills": 4, "smelters": 1, "factories": 1, "power_gen": 125, "units": 8, "graphite": 18}, "requests": {"self": 100, "build": 50}, "accepted_actions": 50}},
+                {"report": {"outcome": "timeout", "progress": 8.785, "enemy_base_damage": 0.0, "gains": {"drills": 8, "smelters": 1, "factories": 1, "power_gen": 29, "silicon": 186, "graphite": 1, "units": 2}, "requests": {"self": 100, "build": 50}, "accepted_actions": 50}},
+            ])
+
+            class FakeModel1:
+                def completion(self, messages, tools=None):
+                    seen.append([dict(m) for m in messages])
+                    return next(calls)
+
+            def fake_ws(dev, call):
+                cur_state["files"][call["path"]] = call["content"]
+                return "saved " + call["path"]
+
+            def fake_prac(dev, model, arena, duration, practices, st):
+                ver = st.version(dev.snapshot())
+                practices.append("p-" + ver[:6])
+                return {"version": ver, **next(replies)}
+
+            with patch("lab.training.Worker", FakeWorker), patch("lab.training.workspace_call", fake_ws), \
+                 patch("lab.training.practice", fake_prac), redirect_stdout(io.StringIO()):
+                out_files, _ = develop(store, FakeModel1(), r2, "standard", parent, "ctx", max_steps=12)
+
+            self.assertEqual(out_files["player.py"], "# r152-s35\n")
+            fb_s30 = json.loads(seen[2][-1]["content"])
+            self.assertIn("unlocked ['enemy_base_damage'] and beat incumbent", fb_s30.get("warning", ""))
+            self.assertIn("recovering them would add even more margin", fb_s30.get("warning", ""))
+            self.assertNotIn("verify this is not a regression", fb_s30.get("warning", ""))
+            fb_s33 = json.loads(seen[4][-1]["content"])
+            self.assertNotIn("consecutive regressed practices", fb_s33.get("warning", ""))
+            self.assertNotIn("restore_champion", fb_s33.get("warning", ""))
+
+            # Part (b): Promote a champion with tiny 0.0006 enemy_base_damage on B (9.086);
+            # verify incumbent_baseline exposes max_enemy_base_damage and 2x B=9.07 (ebd=0) + A gain submits cleanly!
+            inc_b_tiny = [base0, {**base0, "t": 480.0, "enemy_base_hp": 99940, "drills": 4, "smelters": 1, "factories": 1, "power_gen": 125, "graphite": 18, "units": 8}]
+            r3, _ = store.begin("standard")
+            champ2 = store.version({"build.sh": "true\n", "player.py": "# champ-ebd\n"})
+            ra2 = write_match("m2-a", "A", inc_a)
+            rb2 = write_match("m2-b", "B", inc_b_tiny)
+            store.stage(r3, champ2, {})
+            store.finish(r3, "promoted", {
+                "training": {
+                    "incumbent": {"games": 2, "wins": 0, "losses": 0, "mean_progress": round((ra["progress"] + rb["progress"]) / 2, 3)},
+                    "candidate": {"games": 2, "wins": 0, "losses": 0, "mean_progress": round((ra2["progress"] + rb2["progress"]) / 2, 3)},
+                    "matches": (["m1-a", "m1-b"], ["m2-a", "m2-b"]),
+                },
+            })
+
+            r4, parent2 = store.begin("standard")
+            self.assertEqual(parent2, champ2)
+            cur_state = {"files": dict(store.files(parent2))}
+            seen2 = []
+            calls2 = iter([
+                tc("b1", "write", {"path": "player.py", "content": "# r153-gain-a\n"}),
+                tc("b2", "practice", {"arena": "B", "seconds": 480}),  # 9.07 (ebd=0 vs tiny 0.0006)
+                tc("b3", "practice", {"arena": "B", "seconds": 480}),  # 9.07 again
+                tc("b4", "practice", {"arena": "A", "seconds": 480}),  # 10.5 (strong A gain!)
+                tc("b5", "submit", {"hypothesis": "h", "change": "c", "expected": "e"}),
+            ])
+            replies2 = iter([
+                {"report": {"outcome": "timeout", "progress": 9.07, "enemy_base_damage": 0.0, "gains": {"drills": 4, "smelters": 1, "factories": 1, "power_gen": 125, "units": 8, "graphite": 18}, "requests": {"self": 100, "build": 50}, "accepted_actions": 50}},
+                {"report": {"outcome": "timeout", "progress": 9.07, "enemy_base_damage": 0.0, "gains": {"drills": 4, "smelters": 1, "factories": 1, "power_gen": 125, "units": 8, "graphite": 18}, "requests": {"self": 100, "build": 50}, "accepted_actions": 50}},
+                {"report": {"outcome": "timeout", "progress": 10.5, "enemy_base_damage": 0.05, "gains": {"drills": 8, "smelters": 1, "factories": 1, "power_gen": 29, "silicon": 186, "graphite": 1, "units": 4}, "requests": {"self": 100, "build": 50}, "accepted_actions": 50}},
+            ])
+
+            class FakeModel2:
+                def completion(self, messages, tools=None):
+                    seen2.append([dict(m) for m in messages])
+                    return next(calls2)
+
+            def fake_prac2(dev, model, arena, duration, practices, st):
+                ver = st.version(dev.snapshot())
+                practices.append("p-" + ver[:6])
+                return {"version": ver, **next(replies2)}
+
+            with patch("lab.training.Worker", FakeWorker), patch("lab.training.workspace_call", fake_ws), \
+                 patch("lab.training.practice", fake_prac2), redirect_stdout(io.StringIO()):
+                out_files2, _ = develop(store, FakeModel2(), r4, "standard", parent2, "ctx", max_steps=10)
+
+            self.assertEqual(out_files2["player.py"], "# r153-gain-a\n")
+            init2 = json.loads(seen2[0][1]["content"])
+            self.assertEqual(init2["incumbent_baseline"]["arenas"]["B"]["max_enemy_base_damage"], 0.0006)
+            self.assertNotIn("max_enemy_core_damage", init2["incumbent_baseline"]["arenas"]["B"])
+            self.assertNotIn("max_enemy_base_damage", init2["incumbent_baseline"]["arenas"]["A"])
+            fb_b1 = json.loads(seen2[2][-1]["content"])
+            self.assertNotIn("verify this is not a regression", fb_b1.get("warning", ""))
