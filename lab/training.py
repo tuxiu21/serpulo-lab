@@ -16,10 +16,10 @@ PROTOCOL = """Import game from sdk. game(op, **args) returns a JSON value or rai
 Coordinates: integer tile (x,y), +x=east, +y=north. Rotations 0,1,2,3 = east(+1,0), north(0,+1), west(-1,0), south(0,-1).
 Multi-tile blocks: anchor (x,y) occupies [x+sizeOffset .. x+sizeOffset+size-1] where sizeOffset=-((size-1)//2)
 (size 2 -> x..x+1, y..y+1; size 3 -> x-1..x+1, y-1..y+1; size 4 -> x-1..x+2, y-1..y+2). sizeOffset is returned by block()/building().
-self: own unit {id,type,x,y,hp,maxHp,plans,buildPlans?,carry,item,canMineTier,capacity}, core {x,y,size,sizeOffset,items}, width,height,wave,waveSeconds,fog.
-units: optional team,id,offset,limit(<=256, default 64). buildings: optional team,block,offset,limit(<=256, default 64). Both return {rows,total}; paginate with offset if total>len(rows).
+self: team, dead, own unit {id,type,team,x,y,hp,maxHp,shooting,commandable,vx,vy,plans,buildPlans?,carry,item,canMineTier,capacity}, core {x,y,size,sizeOffset,items}, width,height,wave,waveSeconds,fog.
+units: optional team,id,offset,limit(<=256, default 64); rows {id,type,team,x,y,hp,maxHp,shooting,commandable,vx,vy}. buildings: optional team,block,offset,limit(<=256, default 64). Both return {rows,total}; paginate with offset if total>len(rows). team matches the exact Mindustry team name (e.g. self()["team"], NOT "enemy"/"own"); omit team to list all visible teams and filter by row["team"] != self()["team"].
 area(x,y,radius<=12): {tiles:[{x,y,floor,overlay,ore?,block,rot?,anchorX?,anchorY?,solid,team?}]}.
-building(x,y): building or null. Own buildings expose items, liquids, power(0..1), powerBalance/powerProduced/powerNeeded(per sec), battery, config, progress, producing, payload, front, carried(belt items), linkX/linkY. Under construction, block is "build1".."build9" until completed; config applies after completion.
+building(x,y): building or null ({x,y,block,size,sizeOffset,team,rot,hp,maxHp}). Own buildings also expose items, liquids, power(0..1), powerBalance/powerProduced/powerNeeded(per sec), battery/batteryCapacity, config(content name or int, e.g. factory plan index; power-node links are not exposed here), progress, producing, payload, front, carried(belt items), linkX/linkY(item bridge only). Under construction, block is "build1".."build9" until completed; config applies after completion.
 catalog(): list ordinary blocks, items, units and readable sensor names.
 block(name): size, sizeOffset, category, cost, rotate, hasPower/hasItems/hasLiquids, consumePower/powerProduction(per sec), consumeItems/consumeLiquids, craftTime, outputItems/outputLiquid, drillTier, laserRange, bridgeRange, range, ammoItems, plans(UnitFactory), upgrades(Reconstructor).
 sense(fields=[...],x,y) or sense(fields=[...],id=unit_id): ordinary game logic sensor readings for your own entities.
@@ -30,9 +30,9 @@ Returns {size,offset,next,base64}. Raw map data is for this match only.
 canBuild(x,y,block,rot=0): {valid:bool}.
 move/mine(x,y); build(x,y,block,rot=0); break(x,y); stop(); aim(x,y,shoot=True).
 build/break queue up to 128 plans; your unit flies to and builds plans in order. If resources for the head plan are missing, the queue stalls until supplied or cleared with stop().
-config(x,y,value=...): unit/item/liquid name, integer, {"x":tx,"y":ty} (to link power nodes, item bridges, mass drivers), or null (clear).
+config(x,y,value=...): unit name (UnitFactory -> plan index), item/liquid name, integer, {"x":tx,"y":ty} (power nodes TOGGLE the link, so re-configuring an already-linked or auto-linked target disconnects it; item bridges/mass drivers set link), or null (clear).
 rotate(x,y,clockwise=True); withdraw(x,y,item,amount), deposit(x,y) require transfer range.
-command(x,y,ids=[...],attack=False,targetUnit=id?,queue=False): works on any map tile including fog.
+command(x,y,ids=[...],attack=False,targetUnit=id?,queue=False): works on any map tile including fog; attack=True targets a visible enemy building at (x,y) if present (else moves to (x,y)), targetUnit targets a visible enemy unit id.
 decision(summary) records a short player-facing intent when your plan changes.
 reason(prompt) can ask the host model for text up to 12 times per match. Output uses the same match clock.
 Use on-demand observations. Keep player.py running until the judge ends the match. Only SDK messages go to stdout. Debug logs go to stderr.
@@ -1238,7 +1238,7 @@ def develop(store, model, number, profile, parent, context, max_steps):
                     step_blocked = True
                     raise ValueError(
                         f"blocked prolonged shell-only loop ({shell_no_edit_streak} consecutive shell calls without modifying code or practicing); "
-                        "edit code, run practice, or submit"
+                        "use the edit/write tool (not shell), run practice, or submit"
                     )
                 if tool == "shell" and shell_error_streak >= 6:
                     step_blocked = True
@@ -1250,7 +1250,7 @@ def develop(store, model, number, profile, parent, context, max_steps):
                     step_blocked = True
                     raise ValueError(
                         f"blocked prolonged read-only loop ({read_only_streak} consecutive read/shell/game_spec calls "
-                        "without modifying code or practicing); edit code, run practice, or submit"
+                        "without modifying code or practicing); use the edit/write tool (not shell), run practice, or submit"
                     )
                 if tool in WORKSPACE_TOOLS:
                     result = workspace_call(dev, call)
@@ -1284,7 +1284,7 @@ def develop(store, model, number, profile, parent, context, max_steps):
                                 raise ValueError(
                                     f"blocked repetitive shell output ({same_shell_out_streak}x consecutive shell calls "
                                     f"returned identical {len(norm_out)}-char output); stop re-querying the same data "
-                                    "and edit code, run practice, or submit"
+                                    "and use edit/write, run practice, or submit"
                                 )
                             result = (
                                 f"[identical {len(norm_out)}-char output to previous shell call omitted; "
@@ -1786,12 +1786,12 @@ def develop(store, model, number, profile, parent, context, max_steps):
             if tool == "shell" and not step_blocked and shell_no_edit_streak in (8, 12):
                 warnings.append(
                     f"{shell_no_edit_streak} consecutive shell calls without modifying code or practicing; "
-                    "combine log queries into one command and move on to editing/practicing."
+                    "combine log queries into one command and move on to edit/write or practice."
                 )
             elif tool in READ_ONLY_TOOLS and not step_blocked and read_only_streak in (12, 16):
                 warnings.append(
                     f"{read_only_streak} consecutive read-only calls (read/shell/game_spec) without modifying code or practicing; "
-                    "implement a targeted edit and test it with practice."
+                    "use the edit/write tool to apply a targeted change and test it with practice."
                 )
             if tool == "shell" and not step_blocked and shell_error_streak in (4, 5):
                 warnings.append(

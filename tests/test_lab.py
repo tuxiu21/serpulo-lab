@@ -3766,3 +3766,54 @@ class RegressionGuardAndRestoreTests(unittest.TestCase):
                  patch("lab.training.practice", fake_prac2), redirect_stdout(io.StringIO()):
                 out_files2, _ = develop(store, FakeModel2(), r3, "standard", parent, "ctx", max_steps=10)
             self.assertEqual(out_files2["player.py"], "# faster-240s\n")
+
+    def test_protocol_documents_exact_playerio_semantics_and_loop_blocks_steer_off_shell(self):
+        from lab.training import PROTOCOL
+        # Exact bridge/PlayerIO.java semantics documented without map-specific assumptions.
+        self.assertIn('self: team, dead,', PROTOCOL)
+        self.assertIn('NOT "enemy"/"own"', PROTOCOL)
+        self.assertIn('row["team"] != self()["team"]', PROTOCOL)
+        self.assertIn('power-node links are not exposed here', PROTOCOL)
+        self.assertIn('linkX/linkY(item bridge only)', PROTOCOL)
+        self.assertIn('power nodes TOGGLE the link', PROTOCOL)
+        self.assertIn('attack=True targets a visible enemy building', PROTOCOL)
+
+        # Read-only loop block explicitly tells the developer to use edit/write (not shell).
+        with tempfile.TemporaryDirectory() as temp, patch("lab.state.DATA", Path(temp)), patch("lab.training.DATA", Path(temp)):
+            store = Store()
+            self.addCleanup(store.db.close)
+            r1, parent = store.begin("standard")
+
+            class FakeWorker:
+                def __init__(self, files, **kw):
+                    self.files = dict(files)
+                def __enter__(self):
+                    return self
+                def __exit__(self, *exc):
+                    pass
+                def snapshot(self):
+                    return dict(self.files)
+                def build(self):
+                    pass
+
+            def tc(cid, name, args):
+                return {"tool_calls": [{"id": cid, "function": {"name": name, "arguments": json.dumps(args)}}]}
+
+            seq = [tc(f"r{k}", "read", {"path": "player.py", "start_line": k + 1, "end_line": k + 2}) for k in range(20)]
+            seq.append(tc("s21", "shell", {"command": "echo edit_attempt"}))
+            seq.extend(tc(f"r_end{k}", "read", {"path": "player.py", "start_line": 50 + k, "end_line": 51 + k}) for k in range(6))
+            calls = iter(seq)
+            seen = []
+
+            class FakeModel:
+                def completion(self, messages, tools=None, temperature=None):
+                    seen.append([dict(m) for m in messages])
+                    return next(calls)
+
+            with patch("lab.training.Worker", FakeWorker), patch("lab.training.workspace_call", return_value="line\n"), \
+                 redirect_stdout(io.StringIO()):
+                with self.assertRaises(CandidateError):
+                    develop(store, FakeModel(), r1, "standard", parent, "ctx", max_steps=30)
+            fb21 = json.loads(seen[21][-1]["content"])
+            self.assertIn("blocked prolonged read-only loop", fb21["result"]["error"])
+            self.assertIn("use the edit/write tool (not shell)", fb21["result"]["error"])
