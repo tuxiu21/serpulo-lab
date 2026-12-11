@@ -1441,18 +1441,15 @@ def develop(store, model, number, profile, parent, context, max_steps):
                             if result["version"] != parent:
                                 modified_practiced_arenas.add(call["arena"])
                                 inc_prac = incumbent_practices.get(call["arena"])
-                                if inc_prac is not None and duration <= inc_prac[0]:
+                                if inc_prac is not None and duration == inc_prac[0]:
                                     same_round_inc_prog = float(inc_prac[1])
                                 if arena_base:
-                                    beat_by_inc_prac = (
-                                        inc_prac is not None and duration >= inc_prac[0] and prog < inc_prac[1]
-                                    )
                                     beat_by_inc_drop = (
                                         inc_prac is not None and duration >= inc_prac[0] and prog < inc_prac[1] - 0.15
                                     )
                                     clear_prog_gain = at_t is not None and prog >= at_t["mean_progress"] + 0.5
                                     ref_prog = at_t["mean_progress"] if at_t is not None else float(arena_base["mean_progress"])
-                                    net_gain_with_unlock = bool(unlocked and prog >= ref_prog and not beat_by_inc_prac)
+                                    net_gain_with_unlock = bool(unlocked and prog >= ref_prog and not beat_by_inc_drop)
                                     if at_t is not None:
                                         missed_expected = missed_at_t
                                         tiny_damage_noise = (
@@ -1469,7 +1466,7 @@ def develop(store, model, number, profile, parent, context, max_steps):
                                                 and not tiny_damage_noise
                                             )
                                             or time_matched_prog_drop
-                                            or beat_by_inc_prac
+                                            or beat_by_inc_drop
                                         )
                                     else:
                                         missed_expected = not_yet_hit
@@ -1479,7 +1476,7 @@ def develop(store, model, number, profile, parent, context, max_steps):
                                                 and (duration >= 180 or (duration >= 120 and len(not_yet_hit) >= 2))
                                                 and not net_gain_with_unlock
                                             )
-                                            or beat_by_inc_prac
+                                            or beat_by_inc_drop
                                         )
                                     if severe_regression:
                                         regression_streak += 1

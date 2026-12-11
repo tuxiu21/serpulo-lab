@@ -3591,3 +3591,178 @@ class RegressionGuardAndRestoreTests(unittest.TestCase):
             self.assertNotIn("max_enemy_base_damage", init2["incumbent_baseline"]["arenas"]["A"])
             fb_b1 = json.loads(seen2[2][-1]["content"])
             self.assertNotIn("verify this is not a regression", fb_b1.get("warning", ""))
+
+    def test_same_round_incumbent_tolerance_and_duration_matching(self):
+        from lab.arena import summarize
+        from lab.records import Store
+        from lab.training import develop
+
+        with tempfile.TemporaryDirectory() as temp, patch("lab.state.DATA", Path(temp)), patch("lab.training.DATA", Path(temp)):
+            store = Store()
+            self.addCleanup(store.db.close)
+            matches_dir = Path(temp) / "matches"
+
+            def write_match(mid, arena, samples):
+                d = matches_dir / mid
+                d.mkdir(parents=True, exist_ok=True)
+                rep = summarize(samples, "timeout")
+                (d / "samples.json").write_text(json.dumps(samples))
+                (d / "result.json").write_text(json.dumps({
+                    "arena": arena, "purpose": "comparison", "wave": 1, "duration": samples[-1]["t"],
+                    "requests": {"self": 100, "build": 50}, "accepted_actions": 50, "action_errors": [],
+                    **rep,
+                }))
+                return rep
+
+            base0 = {"t": 0.0, "enemy_hp": 1000, "enemy_base_hp": 100000, "drills": 0, "smelters": 0, "factories": 0, "reconstructors": 0, "power_gen": 0, "units": 0, "heavy": 0, "silicon": 0, "graphite": 0, "titanium": 0, "lead": 0, "copper": 0, "wave": 1}
+            # Historical incumbent B at 240s: mean 8.651 [range 8.276..8.776], at 480s: 9.07.
+            inc_b_lo = [
+                base0,
+                {**base0, "t": 240.0, "drills": 4, "smelters": 1, "factories": 1, "power_gen": 125, "graphite": 0, "units": 6},
+                {**base0, "t": 480.0, "drills": 4, "smelters": 1, "factories": 1, "power_gen": 125, "graphite": 18, "units": 8},
+            ]
+            inc_b_hi = [
+                base0,
+                {**base0, "t": 240.0, "drills": 4, "smelters": 1, "factories": 1, "power_gen": 125, "graphite": 8, "units": 6},
+                {**base0, "t": 480.0, "drills": 4, "smelters": 1, "factories": 1, "power_gen": 125, "graphite": 18, "units": 8},
+            ]
+            inc_a = [
+                base0,
+                {**base0, "t": 240.0, "drills": 8, "smelters": 1, "factories": 1, "power_gen": 29, "silicon": 20, "graphite": 3, "units": 2},
+                {**base0, "t": 480.0, "drills": 8, "smelters": 1, "factories": 1, "power_gen": 29, "silicon": 170, "graphite": 20, "units": 3},
+            ]
+            r1, parent = store.begin("standard")
+            c1 = store.version({"build.sh": "true\n", "player.py": "# prev\n"})
+            ra1 = write_match("m1-a1", "A", inc_a)
+            rb1 = write_match("m1-b1", "B", inc_b_lo)
+            rb2 = write_match("m1-b2", "B", inc_b_hi)
+            rb3 = write_match("m1-b3", "B", inc_b_hi)
+            rb4 = write_match("m1-b4", "B", inc_b_hi)
+            store.stage(r1, c1, {})
+            store.finish(r1, "rejected", {
+                "training": {
+                    "incumbent": {"games": 5, "wins": 0, "losses": 0, "mean_progress": 8.9},
+                    "candidate": {"games": 5, "wins": 0, "losses": 0, "mean_progress": 8.8},
+                    "matches": (["m1-a1", "m1-b1", "m1-b2", "m1-b3", "m1-b4"], ["m1-a1", "m1-b1", "m1-b2", "m1-b3", "m1-b4"]),
+                },
+            })
+
+            class FakeWorker:
+                def __init__(self, files, **kw):
+                    pass
+                def __enter__(self):
+                    return self
+                def __exit__(self, *exc):
+                    pass
+                def snapshot(self):
+                    return dict(cur_state["files"])
+                def build(self):
+                    pass
+
+            def tc(cid, name, args):
+                return {"tool_calls": [{"id": cid, "function": {"name": name, "arguments": json.dumps(args)}}]}
+
+            def fake_ws(dev, call):
+                cur_state["files"][call["path"]] = call["content"]
+                return "saved " + call["path"]
+
+            # Part 1 (R159 S19/S39 pattern):
+            # - Incumbent practices B@240s -> 9.07 (high roll above historical 8.651 [8.276..8.776]).
+            # - Candidate 1 misses graphite -> 8.276 (regression_streak=1).
+            # - Candidate 2 recovers all milestones -> 8.932 (-0.138 vs 9.07, within 0.15 tolerance):
+            #     must NOT warn regression, must RESET regression_streak=0, yet keep same-round 9.07 in baseline_delta
+            #     and keep no-gain submit guard active.
+            # - Candidate 3 drops > 0.15 below same-round 9.07 -> 8.776 (-0.294):
+            #     MUST warn same-round regression (streak=1, NOT 2, proving Candidate 2 reset the streak!).
+            # - Candidate 4 unlocks enemy_base_damage & scores 9.05 (-0.02 vs 9.07, misses graphite):
+            #     net_gain_with_unlock holds (within 0.15 tolerance), emits constructive hint without regression warning!
+            r2, _ = store.begin("standard")
+            cur_state = {"files": dict(store.files(parent))}
+            seen = []
+            calls = iter([
+                tc("s1", "practice", {"arena": "B", "seconds": 240}),  # incumbent high roll 9.07
+                tc("s2", "write", {"path": "player.py", "content": "# c1-miss\n"}),
+                tc("s3", "practice", {"arena": "B", "seconds": 240}),  # 8.276 (missed graphite, streak=1)
+                tc("s4", "write", {"path": "player.py", "content": "# c2-recover-8932\n"}),
+                tc("s5", "practice", {"arena": "B", "seconds": 240}),  # 8.932 (-0.138 vs 9.07 -> clean, streak=0!)
+                tc("s6", "practice", {"arena": "A", "seconds": 240}),  # 8.785 (tie)
+                tc("s7", "submit", {"hypothesis": "h", "change": "c", "expected": "e"}),  # refused no-gain (same-round 9.07)
+                tc("s8", "write", {"path": "player.py", "content": "# c3-drop-8776\n"}),
+                tc("s9", "practice", {"arena": "B", "seconds": 240}),  # 8.776 (-0.294 vs 9.07 -> warns same-round, streak=1!)
+                tc("s10", "write", {"path": "player.py", "content": "# c4-unlock-905\n"}),
+                tc("s11", "practice", {"arena": "B", "seconds": 240}),  # 9.05 (ebd unlock, missed graphite, within 0.15 of 9.07)
+                tc("s12", "practice", {"arena": "A", "seconds": 240}),  # 8.785
+                tc("s13", "submit", {"hypothesis": "h", "change": "c", "expected": "e"}),
+            ])
+            replies = iter([
+                {"report": {"outcome": "timeout", "progress": 9.07, "gains": {"drills": 4, "smelters": 1, "factories": 1, "power_gen": 149, "units": 8, "graphite": 11}, "requests": {"self": 100, "build": 50}, "accepted_actions": 50}},
+                {"report": {"outcome": "timeout", "progress": 8.276, "gains": {"drills": 4, "smelters": 1, "factories": 1, "power_gen": 149, "units": 6, "graphite": 0}, "requests": {"self": 100, "build": 50}, "accepted_actions": 50}},
+                {"report": {"outcome": "timeout", "progress": 8.932, "gains": {"drills": 4, "smelters": 1, "factories": 1, "power_gen": 209, "units": 7, "graphite": 13}, "requests": {"self": 100, "build": 50}, "accepted_actions": 50}},
+                {"report": {"outcome": "timeout", "progress": 8.785, "gains": {"drills": 8, "smelters": 1, "factories": 1, "power_gen": 29, "silicon": 20, "graphite": 3, "units": 2}, "requests": {"self": 100, "build": 50}, "accepted_actions": 50}},
+                {"report": {"outcome": "timeout", "progress": 8.776, "gains": {"drills": 4, "smelters": 1, "factories": 1, "power_gen": 149, "units": 6, "graphite": 10}, "requests": {"self": 100, "build": 50}, "accepted_actions": 50}},
+                {"report": {"outcome": "timeout", "progress": 9.05, "enemy_base_damage": 0.02, "gains": {"drills": 4, "smelters": 1, "factories": 1, "power_gen": 149, "units": 8, "graphite": 0}, "requests": {"self": 100, "build": 50}, "accepted_actions": 50}},
+                {"report": {"outcome": "timeout", "progress": 8.785, "gains": {"drills": 8, "smelters": 1, "factories": 1, "power_gen": 29, "silicon": 20, "graphite": 3, "units": 2}, "requests": {"self": 100, "build": 50}, "accepted_actions": 50}},
+            ])
+
+            class FakeModel1:
+                def completion(self, messages, tools=None):
+                    seen.append([dict(m) for m in messages])
+                    return next(calls)
+
+            def fake_prac1(dev, model, arena, duration, practices, st):
+                ver = st.version(dev.snapshot())
+                practices.append("p-" + ver[:6])
+                return {"version": ver, **next(replies)}
+
+            with patch("lab.training.Worker", FakeWorker), patch("lab.training.workspace_call", fake_ws), \
+                 patch("lab.training.practice", fake_prac1), redirect_stdout(io.StringIO()):
+                out_files, _ = develop(store, FakeModel1(), r2, "standard", parent, "ctx", max_steps=16)
+
+            self.assertEqual(out_files["player.py"], "# c4-unlock-905\n")
+            # S5 (8.932 vs same-round 9.07): no regression warning, same_round still exposed in baseline_delta.
+            fb_s5 = json.loads(seen[5][-1]["content"])
+            self.assertNotIn("verify this is not a regression", fb_s5.get("warning", ""))
+            self.assertNotIn("consecutive regressed practices", fb_s5.get("warning", ""))
+            self.assertEqual(fb_s5["result"]["baseline_delta"]["same_round_incumbent_practice"], {"seconds": 240, "progress": 9.07})
+            # S7 submit still refused as no-gain because 8.932 did not beat same-round 9.07 ceiling.
+            fb_s7 = json.loads(seen[7][-1]["content"])
+            self.assertIn("refused no-gain submit", fb_s7["result"]["error"])
+            self.assertIn("same-round 9.07", fb_s7["result"]["error"])
+            # S9 (8.776 vs same-round 9.07, -0.294 > 0.15): warns same-round regression with streak=1 (NOT 2!).
+            fb_s9 = json.loads(seen[9][-1]["content"])
+            self.assertIn("vs same-round incumbent practice 9.07", fb_s9.get("warning", ""))
+            self.assertNotIn("consecutive regressed practices", fb_s9.get("warning", ""))
+            # S11 (9.05 with enemy_base_damage unlock, within 0.15 of 9.07): constructive hint, no regression warning.
+            fb_s11 = json.loads(seen[11][-1]["content"])
+            self.assertIn("unlocked ['enemy_base_damage'] and beat incumbent", fb_s11.get("warning", ""))
+            self.assertNotIn("verify this is not a regression", fb_s11.get("warning", ""))
+
+            # Part 2: Longer same-round incumbent practice (B@480s=9.07) must NOT raise B@240s ceiling above historical 8.776!
+            r3, _ = store.begin("standard")
+            cur_state = {"files": dict(store.files(parent))}
+            calls2 = iter([
+                tc("d1", "practice", {"arena": "B", "seconds": 480}),  # incumbent 480s = 9.07
+                tc("d2", "write", {"path": "player.py", "content": "# faster-240s\n"}),
+                tc("d3", "practice", {"arena": "B", "seconds": 240}),  # 8.95 beats historical 240s max 8.776!
+                tc("d4", "practice", {"arena": "A", "seconds": 240}),  # 8.785
+                tc("d5", "submit", {"hypothesis": "h", "change": "c", "expected": "e"}),  # should submit without no-gain refusal!
+            ])
+            replies2 = iter([
+                {"report": {"outcome": "timeout", "progress": 9.07, "gains": {"drills": 4, "smelters": 1, "factories": 1, "power_gen": 149, "units": 8, "graphite": 18}, "requests": {"self": 100, "build": 50}, "accepted_actions": 50}},
+                {"report": {"outcome": "timeout", "progress": 8.95, "gains": {"drills": 4, "smelters": 1, "factories": 1, "power_gen": 149, "units": 7, "graphite": 13}, "requests": {"self": 100, "build": 50}, "accepted_actions": 50}},
+                {"report": {"outcome": "timeout", "progress": 8.785, "gains": {"drills": 8, "smelters": 1, "factories": 1, "power_gen": 29, "silicon": 20, "graphite": 3, "units": 2}, "requests": {"self": 100, "build": 50}, "accepted_actions": 50}},
+            ])
+
+            class FakeModel2:
+                def completion(self, messages, tools=None):
+                    return next(calls2)
+
+            def fake_prac2(dev, model, arena, duration, practices, st):
+                ver = st.version(dev.snapshot())
+                practices.append("p-" + ver[:6])
+                return {"version": ver, **next(replies2)}
+
+            with patch("lab.training.Worker", FakeWorker), patch("lab.training.workspace_call", fake_ws), \
+                 patch("lab.training.practice", fake_prac2), redirect_stdout(io.StringIO()):
+                out_files2, _ = develop(store, FakeModel2(), r3, "standard", parent, "ctx", max_steps=10)
+            self.assertEqual(out_files2["player.py"], "# faster-240s\n")
