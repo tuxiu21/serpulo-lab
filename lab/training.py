@@ -1138,6 +1138,8 @@ def develop(store, model, number, profile, parent, context, max_steps):
     version_practices = {}
     incumbent_practices = {}
     warned_submit_checks = set()
+    single_arena_refused_ids = set()
+    pending_submit_summary = None
     modified_practiced_arenas = set()
     failed_practice_streak = 0
     total_failed_practices = 0
@@ -1347,6 +1349,7 @@ def develop(store, model, number, profile, parent, context, max_steps):
                     if not restore_path:
                         candidate_snapshots.clear()
                         last_good_files = None
+                        pending_submit_summary = None
                         no_new_milestone_practices = 0
                         modified_practiced_arenas.clear()
                         last_workspace_ver = parent
@@ -1640,6 +1643,11 @@ def develop(store, model, number, profile, parent, context, max_steps):
                             f"regression, pass practice on arena {hard_reg['arena']}, or call restore_champion "
                             "(cannot override without fixing or re-verifying)."
                         )
+                    missing_arenas = (
+                        [a for a in eval_arenas if a not in {p["arena"] for p in cur_pracs}]
+                        if len(eval_arenas) > 1 and cur_pracs
+                        else []
+                    )
                     if steps_left_now >= 1 and submit_key not in warned_submit_checks:
                         if not cur_pracs:
                             warned_submit_checks.add(submit_key)
@@ -1667,17 +1675,22 @@ def develop(store, model, number, profile, parent, context, max_steps):
                                 f"incumbent {worst['incumbent_at_t']}). Fix the regression (check peak alive units or stalled blocks) "
                                 "or call submit again if you are certain it improves over eval_seconds."
                             )
-                        if len(eval_arenas) > 1:
-                            tested_arenas = {p["arena"] for p in cur_pracs}
-                            missing_arenas = [a for a in eval_arenas if a not in tested_arenas]
-                            if missing_arenas:
-                                warned_submit_checks.add(submit_key)
-                                raise ValueError(
-                                    f"refused single-arena submit: source {cur_id[:10]} was only practiced on "
-                                    f"{sorted(tested_arenas)} (missing eval arena(s): {missing_arenas}); run practice on "
-                                    f"arena {missing_arenas[0]} to verify cross-map generalization before submitting "
-                                    "(or call submit again to override)."
-                                )
+                    if steps_left_now >= 1 and missing_arenas:
+                        tested_arenas = {p["arena"] for p in cur_pracs}
+                        single_arena_refused_ids.add(cur_id)
+                        pending_submit_summary = (cur_id, summary)
+                        extra = (
+                            " (this is your final remaining step; if the practice passes without regression, "
+                            "the working tree will be evaluated automatically at the step limit)."
+                            if steps_left_now == 1
+                            else " before submitting (cannot override while steps remain)."
+                        )
+                        raise ValueError(
+                            f"refused single-arena submit: source {cur_id[:10]} was only practiced on "
+                            f"{sorted(tested_arenas)} (missing eval arena(s): {missing_arenas}); run practice on "
+                            f"arena {missing_arenas[0]} to verify cross-map generalization{extra}"
+                        )
+                    if steps_left_now >= 1 and submit_key not in warned_submit_checks:
                         latest_by_arena = {p["arena"]: p for p in cur_pracs}
                         all_no_gain = bool(latest_by_arena) and all(
                             p["seconds"] >= 120
@@ -1702,13 +1715,28 @@ def develop(store, model, number, profile, parent, context, max_steps):
                                     parts.append(f"incumbent {p['incumbent_at_t']}{rng}")
                                 if p.get("same_round_inc_prog") is not None:
                                     parts.append(f"same-round {p['same_round_inc_prog']}")
+                                if p.get("incumbent_mean") is not None and p["seconds"] < eval_seconds:
+                                    parts.append(f"eval@{eval_seconds}s {p['incumbent_mean']}")
                                 details.append(f"{arena}@{p['seconds']}s: {p['progress']} vs {', '.join(parts)}")
+                            short_cap_note = ""
+                            if all(
+                                p.get("incumbent_mean") is not None
+                                and p["seconds"] < eval_seconds
+                                and float(p.get("progress") or 0.0) <= float(p["incumbent_mean"]) + 0.05
+                                for p in latest_by_arena.values()
+                            ):
+                                short_cap_note = (
+                                    f" Note: reaching the incumbent's eval@{eval_seconds}s score earlier in a shorter "
+                                    f"practice does not raise the {eval_seconds}s evaluation score unless it unlocks a "
+                                    "missing milestone, higher peak units, or enemy damage."
+                                )
                             warned_submit_checks.add(submit_key)
+                            pending_submit_summary = (cur_id, summary)
                             raise ValueError(
                                 f"refused no-gain submit: source {cur_id[:10]} unlocked 0 new milestones and did not "
-                                f"exceed the incumbent's time-matched range on any practiced arena ({'; '.join(details)}). "
-                                "Target a missing milestone, verify with a longer/repeat practice if the gain appears "
-                                "later or via cross-run reliability, or call submit again to override."
+                                f"exceed the incumbent's time-matched range on any practiced arena ({'; '.join(details)})."
+                                f"{short_cap_note} Target a missing milestone, verify with a longer/repeat practice if "
+                                "the gain appears later or via cross-run reliability, or call submit again to override."
                             )
                     elif steps_left_now == 0:
                         if not cur_pracs and (regression_streak >= 1 or last_good_files is not None):
@@ -1733,6 +1761,20 @@ def develop(store, model, number, profile, parent, context, max_steps):
                                 f"refused regressed final-step submit: source {cur_id[:10]} scored below time-matched incumbent "
                                 f"across practiced arenas with 0 new milestones (arena {worst['arena']} {worst['seconds']}s: "
                                 f"{worst['progress']} vs incumbent {worst['incumbent_at_t']})"
+                            )
+                        if (
+                            cur_id in single_arena_refused_ids
+                            and missing_arenas
+                            and all(
+                                (p.get("incumbent_at_t") is not None or p.get("same_round_inc_prog") is not None)
+                                and not p.get("unlocked")
+                                and not p.get("beat_inc_at_t")
+                                for p in cur_pracs
+                            )
+                        ):
+                            raise ValueError(
+                                f"refused single-arena final-step submit: source {cur_id[:10]} ignored prior single-arena "
+                                f"refusal (still missing {missing_arenas}) with 0 new milestones and no gain over incumbent"
                             )
                     trace.write(json.dumps({"step": i+1, "result": "submitted for evaluation"})+"\n")
                     return files, {**summary, "practices": practices}
@@ -1865,6 +1907,24 @@ def develop(store, model, number, profile, parent, context, max_steps):
                     for p in cur_pracs
                 ):
                     raise CandidateError("working tree regressed in practice")
+                missing_end = (
+                    [a for a in eval_arenas if a not in {p["arena"] for p in cur_pracs}]
+                    if len(eval_arenas) > 1
+                    else []
+                )
+                if (
+                    cur_id in single_arena_refused_ids
+                    and missing_end
+                    and all(
+                        (p.get("incumbent_at_t") is not None or p.get("same_round_inc_prog") is not None)
+                        and not p.get("unlocked")
+                        and not p.get("beat_inc_at_t")
+                        for p in cur_pracs
+                    )
+                ):
+                    raise CandidateError(
+                        f"working tree remained unpracticed on {missing_end} after single-arena submit refusal with 0 gain"
+                    )
             elif last_good_files is not None:
                 raise CandidateError("working tree unverified in practice")
             elif regression_streak >= 2:
@@ -1873,14 +1933,38 @@ def develop(store, model, number, profile, parent, context, max_steps):
                 raise CandidateError("working tree unverified after practice regression")
             note = "step limit reached; evaluating the last buildable working tree"
         except (ValueError, CandidateError) as error:
-            if str(error).startswith("source unchanged") or last_good_files is None:
+            fallback_blocked = False
+            if last_good_files is not None:
+                fb_id = source_id(last_good_files)
+                fb_pracs = version_practices.get(fb_id) or []
+                fb_missing = (
+                    [a for a in eval_arenas if a not in {p["arena"] for p in fb_pracs}]
+                    if len(eval_arenas) > 1
+                    else []
+                )
+                if (
+                    fb_id in single_arena_refused_ids
+                    and fb_missing
+                    and bool(fb_pracs)
+                    and all(
+                        (p.get("incumbent_at_t") is not None or p.get("same_round_inc_prog") is not None)
+                        and not p.get("unlocked")
+                        and not p.get("beat_inc_at_t")
+                        for p in fb_pracs
+                    )
+                ):
+                    fallback_blocked = True
+            if str(error).startswith("source unchanged") or last_good_files is None or fallback_blocked:
                 raise CandidateError(f"development budget finished: {error}") from error
             check_general(last_good_files)
             with Worker(last_good_files) as clean:
                 clean.build()
             files = last_good_files
             note = "step limit reached; fell back to last passing practice snapshot"
-        return files, {"submission": note, "practices": practices}
+        draft = {"submission": note, "practices": practices}
+        if pending_submit_summary and source_id(files) == pending_submit_summary[0]:
+            draft = {**pending_submit_summary[1], **draft}
+        return files, draft
 
 
 def check_general(files):

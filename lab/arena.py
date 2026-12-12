@@ -15,10 +15,21 @@ from .sandbox import DEBUG_OWNER, OWNER, Channel, Worker, docker_name, isolation
 
 ANSI = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 KICK_RE = re.compile(r"Kicking connection .*?;\s*Reason:\s*(.+)")
+VANILLA_TEAMS = frozenset({"derelict", "sharded", "crux", "malis", "green", "blue", "neoplastic"})
+_TEAM_NUM_RE = re.compile(r"^team#(\d+)$")
 _LIVE_LOCK = threading.Lock()
 _ARENA_START_LOCK = threading.Lock()
 _LIVE_MATCHES = {}
 PRUNE_LOGS = ("events.jsonl", "trace.jsonl", "observations.jsonl", "client.log", "server.log", "player.log")
+
+
+def _valid_team_filter(team):
+    if not isinstance(team, str):
+        return False
+    if team in VANILLA_TEAMS:
+        return True
+    match = _TEAM_NUM_RE.match(team)
+    return bool(match and 0 <= int(match.group(1)) <= 255)
 
 
 class CandidateMatchError(CandidateError):
@@ -66,6 +77,8 @@ class ObservationBuffer:
             return (op, q.get("x"), q.get("y"), q.get("id"))
         if op == "block":
             return (op, q.get("name"))
+        if op in ("units", "buildings"):
+            return (op, q.get("team"), q.get("block"))
         return op
 
     def record(self, q, reply, now, elapsed, limit=96_000):
@@ -79,10 +92,16 @@ class ObservationBuffer:
         self._seen_counts[key] = seen_count
         self._seq += 1
         item = (self._seq, bounded_record(q, reply, elapsed, limit=limit))
-        self._first.setdefault(op, item)
+        first_key = (op, q.get("team")) if op in ("units", "buildings") and len(self._first) < 64 else op
+        self._first.setdefault(first_key, item)
         cp_interval = OBS_CHECKPOINT_INTERVAL.get(op)
         if cp_interval is not None and elapsed >= cp_interval and (op != "building" or seen_count >= 2):
-            cp_key = key if op == "building" else op
+            if op == "building":
+                cp_key = key
+            elif op in ("units", "buildings"):
+                cp_key = (op, q.get("team"))
+            else:
+                cp_key = op
             if elapsed - self._last_checkpoint.get(cp_key, 0.0) >= cp_interval:
                 self._last_checkpoint[cp_key] = elapsed
                 cp_bucket = self._checkpoints.get(op)
@@ -398,7 +417,19 @@ class PlayerBroker:
                 except LabError as exc:
                     reply = {"error": str(exc)[:300]}
         elif op in READS or op in ACTIONS:
-            reply = self.arena.call(q)
+            if op in ("units", "buildings") and "team" in q and q["team"] is not None:
+                team = q["team"]
+                if not isinstance(team, str) or (team == "" and op == "units") or (team != "" and not _valid_team_filter(team)):
+                    reply = {
+                        "error": (
+                            f"invalid team filter {team!r}: use exact Mindustry team name "
+                            "(e.g. self()['team']) or omit team and filter row['team'] != self()['team']"
+                        )
+                    }
+                else:
+                    reply = self.arena.call(q)
+            else:
+                reply = self.arena.call(q)
         else:
             reply = {"error": "unavailable operation"}
         if isinstance(reply, dict) and "error" in reply:
