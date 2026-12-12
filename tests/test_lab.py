@@ -3817,3 +3817,120 @@ class RegressionGuardAndRestoreTests(unittest.TestCase):
             fb21 = json.loads(seen[21][-1]["content"])
             self.assertIn("blocked prolonged read-only loop", fb21["result"]["error"])
             self.assertIn("use the edit/write tool (not shell)", fb21["result"]["error"])
+
+    def test_cached_sample_retry_stale_skip_and_eval_infra_retry(self):
+        # 1. Arena.sample() with pre-defined __serpuloSample(seq) uses sequenced tags,
+        #    retries once on silent timeout, and ignores stale late responses from prior seqs.
+        arena = Arena("A", Path("/tmp"))
+        arena._sample_ready = True
+        fake_server = Mock()
+        sent = []
+        fake_server.send.side_effect = sent.append
+        p1 = json.dumps({"team": 1, "players": 1, "wave": 1})
+        p2 = json.dumps({"team": 1, "players": 1, "wave": 2})
+        # Call 1 (seq=1): first attempt silent (None), second attempt returns DATA#1.
+        # Call 2 (seq=2): stale late DATA#1 arrives first, then real DATA#2.
+        lines = iter([
+            None,
+            f"[12-12-2026 05:47:01] [I] {arena.marker}DATA#1 {p1}",
+            f"[12-12-2026 05:47:02] [I] {arena.marker}DATA#1 {p1}",
+            f"[12-12-2026 05:47:03] [I] {arena.marker}DATA#2 {p2}",
+            "java.lang.RuntimeException: boom",
+        ])
+        fake_server.line.side_effect = lambda wait: next(lines, None)
+        arena.server = fake_server
+
+        snap1 = arena.sample(timeout=1.0)
+        self.assertEqual(snap1["wave"], 1)
+        self.assertEqual(sent, ["js __serpuloSample(1)", "js __serpuloSample(1)"])
+
+        snap2 = arena.sample(timeout=1.0)
+        self.assertEqual(snap2["wave"], 2)
+        self.assertEqual(sent[-1], "js __serpuloSample(2)")
+
+        # Server Exception fails immediately without retrying.
+        with self.assertRaisesRegex(LabError, "server observation failed"):
+            arena.sample(timeout=1.0)
+        self.assertEqual(sent.count("js __serpuloSample(3)"), 1)
+
+        # Persistent silence raises timeout after 1+retries attempts.
+        with self.assertRaisesRegex(LabError, "server observation timed out"):
+            arena.sample(timeout=1.0)
+        self.assertEqual(sent.count("js __serpuloSample(4)"), 2)
+
+        # 2. Parallel compare() retries a single transient infra LabError without aborting siblings,
+        #    while persistent infra failure still aborts, and CandidateMatchError is never retried.
+        with tempfile.TemporaryDirectory() as temp, patch("lab.state.DATA", Path(temp)), \
+             patch("lab.training.EVAL_INFRA_RETRY_DELAY", 0.0):
+            store = Store()
+            self.addCleanup(store.db.close)
+            cand = store.version({"player.py": "pass", "build.sh": "true"})
+            lock = threading.Lock()
+
+            # 2a. One transient timeout on incumbent arena B recovers on retry.
+            flaked = {"done": False}
+            calls = []
+            def flaky_play(files, alias, seconds, purpose, model, abort=None):
+                is_cand = source_id(files) == cand
+                with lock:
+                    calls.append((alias, is_cand))
+                    if not is_cand and alias == "B" and not flaked["done"]:
+                        flaked["done"] = True
+                        raise LabError("server observation timed out")
+                    idx = len(calls)
+                return dict(result(alias, progress=5 if is_cand else 1), id=f"ok-{idx}", seconds=seconds, purpose=purpose)
+
+            buf = io.StringIO()
+            with patch("lab.training.play", flaky_play), redirect_stdout(buf):
+                verdict, info = compare(store, None, 1, (store.seed, cand), ("A", "B"), 60, 2, "comparison", jobs=3)
+            self.assertEqual(verdict, 1)
+            self.assertEqual(info["incumbent"]["games"], 4)
+            self.assertEqual(info["candidate"]["games"], 4)
+            self.assertEqual(len(calls), 9)  # 8 matches + 1 retried match
+            self.assertIn("retrying comparison B", buf.getvalue())
+
+            # 2b. Persistent infra error fails after exhausting retries and aborts remaining matches.
+            fail_calls = []
+            def dead_play(files, alias, seconds, purpose, model, abort=None):
+                with lock:
+                    fail_calls.append(alias)
+                raise LabError("server observation timed out")
+
+            with patch("lab.training.play", dead_play), redirect_stdout(io.StringIO()):
+                with self.assertRaisesRegex(LabError, "server observation timed out"):
+                    compare(store, None, 1, (store.seed, cand), ("A", "B"), 60, 2, "comparison", jobs=2)
+            self.assertGreaterEqual(len(fail_calls), 2)
+            self.assertLess(len(fail_calls), 16)
+
+            # 2c. CandidateMatchError is never retried.
+            cand_calls = []
+            def bad_cand_play(files, alias, seconds, purpose, model, abort=None):
+                is_cand = source_id(files) == cand
+                with lock:
+                    cand_calls.append((alias, is_cand))
+                if is_cand:
+                    raise CandidateMatchError("bad-c", "kicked")
+                return dict(result(alias, progress=1), id="inc", seconds=seconds, purpose=purpose)
+
+            with patch("lab.training.play", bad_cand_play), redirect_stdout(io.StringIO()):
+                with self.assertRaises(CandidateMatchError):
+                    compare(store, None, 1, (store.seed, cand), ("A",), 60, 1, "comparison", jobs=1)
+            self.assertEqual(sum(1 for _, is_c in cand_calls if is_c), 1)
+
+            # 2d. practice() retries transient infra LabError once and succeeds, but does not retry CandidateMatchError.
+            with patch("lab.training.DATA", Path(temp)):
+                dev, ids = Mock(), []
+                dev.snapshot.return_value = {"player.py": "pass", "build.sh": "true"}
+                store_mock = Mock()
+                store_mock.version.return_value = "v-prac"
+                p_attempts = {"n": 0}
+                def flaky_prac(*args, **kwargs):
+                    p_attempts["n"] += 1
+                    if p_attempts["n"] == 1:
+                        raise LabError("server observation timed out")
+                    return {"id": "p-ok", "outcome": "timeout", "progress": 1.0}
+                with patch("lab.training.play", flaky_prac), redirect_stdout(io.StringIO()):
+                    fb = practice(dev, None, "A", 10, ids, store_mock)
+                self.assertEqual(p_attempts["n"], 2)
+                self.assertEqual(ids, ["p-ok"])
+                self.assertEqual(fb["report"]["progress"], 1.0)

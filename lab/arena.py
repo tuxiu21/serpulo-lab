@@ -165,6 +165,8 @@ class Arena:
         self.port = interactive_port
         self.bind = interactive_bind
         self.bridge_lock = threading.RLock()
+        self._sample_ready = False
+        self._sample_seq = 0
 
     def __enter__(self):
         try:
@@ -196,6 +198,13 @@ class Arena:
                 f'return "{self.marker}INIT";}})()'
             )
             self.server.until(lambda s: self.marker+"INIT" in s, 20)
+            self.server.send(
+                'js Vars.mods.getScripts().context.setOptimizationLevel(-1); '
+                f'__serpuloSample=function(seq){{return "{self.marker}DATA#"+seq+" "+{SAMPLE};}}; '
+                f'"{self.marker}SDEF"'
+            )
+            self.server.until(lambda s: self.marker+"SDEF" in s, 20)
+            self._sample_ready = True
             self.client_stack = self.stack.enter_context(contextlib.ExitStack())
             self.join_player()
         except BaseException:
@@ -265,18 +274,29 @@ class Arena:
                 break
         return self.kick_reason
 
-    def sample(self, timeout=20):
-        self.server.send(f'js "{self.marker}DATA "+{SAMPLE}')
-        end = time.monotonic() + timeout
-        while time.monotonic() < end:
-            line = self.server.line(end - time.monotonic())
-            if line is None:
-                break
-            line = self._inspect_server_line(line)
-            if self.marker+"DATA " in line:
-                return json.loads(line.split(self.marker+"DATA ", 1)[1])
-            if "Exception" in line or "Error:" in line:
-                raise LabError("server observation failed: " + line[-340:])
+    def sample(self, timeout=20, retries=1):
+        self._sample_seq += 1
+        seq = self._sample_seq
+        if self._sample_ready:
+            tag = f"{self.marker}DATA#{seq} "
+            cmd = f"js __serpuloSample({seq})"
+            attempts = max(1, 1 + retries)
+        else:
+            tag = f"{self.marker}DATA "
+            cmd = f'js "{self.marker}DATA "+{SAMPLE}'
+            attempts = 1
+        for _ in range(attempts):
+            self.server.send(cmd)
+            end = time.monotonic() + timeout
+            while time.monotonic() < end:
+                line = self.server.line(end - time.monotonic())
+                if line is None:
+                    break
+                line = self._inspect_server_line(line)
+                if tag in line:
+                    return json.loads(line.split(tag, 1)[1])
+                if "Exception" in line or "Error:" in line:
+                    raise LabError("server observation failed: " + line[-340:])
         raise LabError("server observation timed out")
 
 

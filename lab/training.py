@@ -3,7 +3,9 @@ import functools
 import inspect
 import json
 import re
+import subprocess
 import threading
+import time
 from pathlib import Path
 
 from .arena import CandidateMatchError, play, prune_matches, summarize
@@ -370,7 +372,7 @@ def practice(dev, model, alias, duration, practices, store):
     check_general(files)
     version = store.version(files)
     try:
-        report = play(files, alias, duration, "practice", model)
+        report = _play_with_infra_retry(files, alias, duration, "practice", model, version)
         match_id, result = report["id"], brief(report)
     except CandidateMatchError as error:
         match_id, result = error.match_id, {"error": str(error)[:3500]}
@@ -1969,6 +1971,45 @@ def _severe_arena_regression(incumbent, candidate, scores):
     return None
 
 
+EVAL_INFRA_RETRIES = 1
+EVAL_INFRA_RETRY_DELAY = 2.0
+
+
+def _play_with_infra_retry(files, alias, seconds, purpose, model, version, *,
+                           abort=None, print_lock=None, retries=None):
+    """Run one match, retrying transient infrastructure errors without retrying CandidateError."""
+    max_attempts = 1 + (EVAL_INFRA_RETRIES if retries is None else max(0, retries))
+    for attempt in range(1, max_attempts + 1):
+        if abort is not None and abort.is_set():
+            return None
+        try:
+            if abort is None:
+                return play(files, alias, seconds, purpose, model)
+            return play(files, alias, seconds, purpose, model, abort=abort)
+        except CandidateError:
+            if abort is not None:
+                abort.set()
+            raise
+        except (LabError, TimeoutError, EOFError, OSError, subprocess.SubprocessError) as exc:
+            if abort is not None and abort.is_set():
+                raise
+            if attempt >= max_attempts:
+                raise
+            msg = (f"  retrying {purpose} {alias} {version[:10]} "
+                   f"(attempt {attempt + 1}/{max_attempts}) after infra error: {exc}")
+            if print_lock is not None:
+                with print_lock:
+                    print(msg, flush=True)
+            else:
+                print(msg, flush=True)
+            if EVAL_INFRA_RETRY_DELAY > 0:
+                if abort is not None:
+                    if abort.wait(EVAL_INFRA_RETRY_DELAY):
+                        return None
+                else:
+                    time.sleep(EVAL_INFRA_RETRY_DELAY)
+
+
 def _run_paired_matches(store, model, number, versions, arenas, seconds, repeats, purpose, jobs=1, repeat_offset=0):
     sources = (store.files(versions[0]), store.files(versions[1]))
     schedule = []
@@ -1982,7 +2023,7 @@ def _run_paired_matches(store, model, number, versions, arenas, seconds, repeats
     reports = [[None] * total_slots, [None] * total_slots]
     if jobs <= 1:
         for slot, alias, side in schedule:
-            report = play(sources[side], alias, seconds, purpose, model)
+            report = _play_with_infra_retry(sources[side], alias, seconds, purpose, model, versions[side])
             reports[side][slot] = report
             print(f"  {purpose} {alias} {versions[side][:10]}: {report['outcome']} "
                   f"progress={report['progress']} match={report['id']}", flush=True)
@@ -1991,13 +2032,12 @@ def _run_paired_matches(store, model, number, versions, arenas, seconds, repeats
         print_lock = threading.Lock()
         def run_one(item):
             slot, alias, side = item
-            if abort.is_set():
+            report = _play_with_infra_retry(
+                sources[side], alias, seconds, purpose, model, versions[side],
+                abort=abort, print_lock=print_lock,
+            )
+            if report is None:
                 return None
-            try:
-                report = play(sources[side], alias, seconds, purpose, model, abort=abort)
-            except CandidateError:
-                abort.set()
-                raise
             with print_lock:
                 print(f"  {purpose} {alias} {versions[side][:10]}: {report['outcome']} "
                       f"progress={report['progress']} match={report['id']}", flush=True)
