@@ -4137,3 +4137,194 @@ class TeamFilterAndSubmitHardeningTests(unittest.TestCase):
             self.assertIn(f"eval@480s {rb['progress']}", fb_ng["result"]["error"])
             self.assertIn("reaching the incumbent's eval@480s score earlier", fb_ng["result"]["error"])
 
+    def test_early_inconclusive_and_single_arena_nogain_fallback_guards(self):
+        from lab.training import _best_fallback_snapshot, _is_early_inconclusive_practice
+
+        # 1. SYSTEM documents the exact {t,request,reply} schema for /tmp/last-*.jsonl logs.
+        self.assertIn("{t,request,reply}", SYSTEM)
+        self.assertIn('request["op"]', SYSTEM)
+
+        # 2. _is_early_inconclusive_practice treats 150s pre-factory runs (even if slightly above at_t)
+        #    as inconclusive whenever prog stays >1.5 below incumbent's full eval score with 0 new milestones,
+        #    while still recognizing true early breakthroughs or unlocked milestones.
+        self.assertTrue(_is_early_inconclusive_practice({
+            "seconds": 150, "progress": 3.5, "incumbent_at_t": 3.0, "incumbent_mean": 9.382, "unlocked": [],
+        }))
+        self.assertFalse(_is_early_inconclusive_practice({
+            "seconds": 150, "progress": 8.8, "incumbent_at_t": 3.0, "incumbent_mean": 9.382, "unlocked": [],
+        }))
+        self.assertFalse(_is_early_inconclusive_practice({
+            "seconds": 150, "progress": 3.5, "incumbent_at_t": 3.0, "incumbent_mean": 9.382, "unlocked": ["enemy_base_damage"],
+        }))
+
+        # 3. _best_fallback_snapshot prefers a promising snapshot (beat ceiling or cross-arena) over
+        #    an unpromising single-arena no-gain snapshot even if the latter has a larger within-range mean_delta.
+        snaps = {"v-nogain": {"player.py": "# a"}, "v-beat": {"player.py": "# b"}}
+        vpracs = {
+            "v-nogain": [{"arena": "A", "seconds": 240, "progress": 9.382, "incumbent_at_t": 9.173, "incumbent_mean": 9.349, "unlocked": [], "not_yet_hit": [], "missed_expected": [], "beat_inc_at_t": False}],
+            "v-beat": [{"arena": "B", "seconds": 240, "progress": 9.15, "incumbent_at_t": 9.02, "incumbent_mean": 9.07, "unlocked": [], "not_yet_hit": [], "missed_expected": [], "beat_inc_at_t": True}],
+        }
+        self.assertEqual(_best_fallback_snapshot(snaps, vpracs, ("A", "B")), snaps["v-beat"])
+
+        with tempfile.TemporaryDirectory() as temp, patch("lab.state.DATA", Path(temp)), patch("lab.training.DATA", Path(temp)):
+            store = Store()
+            self.addCleanup(store.db.close)
+            matches_dir = Path(temp) / "matches"
+
+            def write_match(mid, arena, samples):
+                d = matches_dir / mid
+                d.mkdir(parents=True, exist_ok=True)
+                rep = summarize(samples, "timeout")
+                (d / "samples.json").write_text(json.dumps(samples))
+                (d / "result.json").write_text(json.dumps({
+                    "arena": arena, "purpose": "comparison", "wave": 1, "duration": samples[-1]["t"],
+                    "requests": {"self": 100, "build": 50}, "accepted_actions": 50, "action_errors": [],
+                    **rep,
+                }))
+                return rep
+
+            base0 = {"t": 0.0, "enemy_hp": 1000, "enemy_base_hp": 300000, "drills": 0, "smelters": 0, "factories": 0, "reconstructors": 0, "power_gen": 0, "units": 0, "heavy": 0, "silicon": 0, "graphite": 0, "titanium": 0, "lead": 0, "copper": 0, "wave": 1}
+            inc_a = [
+                base0,
+                {**base0, "t": 150.0, "drills": 8, "smelters": 1, "power_gen": 29, "silicon": 10},  # 3.0
+                {**base0, "t": 240.0, "drills": 8, "smelters": 1, "factories": 1, "power_gen": 29, "silicon": 17, "graphite": 4, "units": 4},  # 9.382
+                {**base0, "t": 480.0, "drills": 8, "smelters": 1, "factories": 1, "power_gen": 29, "silicon": 17, "graphite": 4, "units": 4},  # 9.382
+            ]
+            inc_b = [
+                base0,
+                {**base0, "t": 240.0, "drills": 4, "smelters": 1, "factories": 1, "power_gen": 149, "graphite": 10, "units": 8},  # 9.07
+                {**base0, "t": 480.0, "drills": 4, "smelters": 1, "factories": 1, "power_gen": 149, "graphite": 10, "units": 8},  # 9.07
+            ]
+            r0, parent = store.begin("standard")
+            c0 = store.version({"build.sh": "true\n", "player.py": "# prev\n"})
+            ra = write_match("f0-oA", "A", inc_a)
+            rb = write_match("f0-oB", "B", inc_b)
+            store.stage(r0, c0, {})
+            store.finish(r0, "rejected", {
+                "reason": "tie",
+                "training": {
+                    "incumbent": {"games": 2, "wins": 0, "losses": 0, "mean_progress": round((ra["progress"] + rb["progress"]) / 2, 3)},
+                    "candidate": {"games": 2, "wins": 0, "losses": 0, "mean_progress": round((ra["progress"] + rb["progress"]) / 2, 3)},
+                    "matches": (["f0-oA", "f0-oB"], ["f0-oA", "f0-oB"]),
+                },
+            })
+
+            class FakeWorker:
+                def __init__(self, files, **kw):
+                    pass
+                def __enter__(self):
+                    return self
+                def __exit__(self, *exc):
+                    pass
+                def snapshot(self):
+                    return dict(cur_state["files"])
+                def build(self):
+                    pass
+
+            def tc(cid, name, args):
+                return {"tool_calls": [{"id": cid, "function": {"name": name, "arguments": json.dumps(args)}}]}
+
+            def fake_ws(dev, call):
+                cur_state["files"][call["path"]] = call["content"]
+                return "saved " + call["path"]
+
+            # Case 1 (R180 pattern): early A@150s=3.5 (pre-factory) must NOT become fallback when later v2 regresses on B;
+            # also verify steps_left_now==1 single-arena refusal warns truthfully about the existing B regression.
+            r1, _ = store.begin("standard")
+            cur_state = {"files": dict(store.files(parent))}
+            seen1 = []
+            calls1 = iter([
+                tc("a1", "write", {"path": "player.py", "content": "# r180-early-150s\n"}),
+                tc("a2", "practice", {"arena": "A", "seconds": 150}),  # 3.5 vs at_t=3.0 (inconclusive!)
+                tc("a3", "write", {"path": "player.py", "content": "# r180-late\n"}),
+                tc("a4", "practice", {"arena": "B", "seconds": 240}),  # 8.276 missing graphite (regression)
+                tc("a5", "submit", {"hypothesis": "h", "change": "c", "expected": "e"}),  # premature regression
+                tc("a6", "submit", {"hypothesis": "h", "change": "c", "expected": "e"}),  # steps_left=1 single-arena
+                tc("a7", "practice", {"arena": "A", "seconds": 240}),  # 9.382 on A, but B still regressed
+            ])
+            replies1 = iter([
+                {"report": {"outcome": "timeout", "progress": 3.5, "gains": {"drills": 8, "smelters": 1, "power_gen": 29, "silicon": 20, "graphite": 4}, "requests": {"self": 100, "build": 50}, "accepted_actions": 50}},
+                {"report": {"outcome": "timeout", "progress": 8.276, "gains": {"drills": 4, "smelters": 1, "factories": 1, "power_gen": 149, "units": 6, "graphite": 0}, "requests": {"self": 100, "build": 50}, "accepted_actions": 50}},
+                {"report": {"outcome": "timeout", "progress": 9.382, "gains": {"drills": 8, "smelters": 1, "factories": 1, "power_gen": 29, "silicon": 17, "graphite": 4, "units": 4}, "requests": {"self": 100, "build": 50}, "accepted_actions": 50}},
+            ])
+
+            class FakeModel1:
+                def completion(self, messages, tools=None, **kw):
+                    seen1.append([dict(m) for m in messages])
+                    return next(calls1)
+
+            def fake_prac1(dev, model, arena, duration, practices, st):
+                ver = st.version(dev.snapshot())
+                practices.append("p-" + ver[:6])
+                return {"version": ver, **next(replies1)}
+
+            with patch("lab.training.Worker", FakeWorker), patch("lab.training.workspace_call", fake_ws), \
+                 patch("lab.training.practice", fake_prac1), redirect_stdout(io.StringIO()):
+                with self.assertRaises(CandidateError) as ctx1:
+                    develop(store, FakeModel1(), r1, "standard", parent, "ctx", max_steps=7)
+            self.assertIn("working tree regressed in practice", str(ctx1.exception))
+            fb_s6 = json.loads(seen1[6][-1]["content"])
+            self.assertIn("still have an unrecovered practice regression", fb_s6["result"]["error"])
+            self.assertNotIn("will be evaluated automatically", fb_s6["result"]["error"])
+
+            # Case 2 (R183 pattern): unsubmitted single-arena no-gain snapshot (A@480s=9.382, missing B)
+            # must NOT trigger a 25-min fallback evaluation after later edits regress and final submit is refused!
+            r2, _ = store.begin("standard")
+            cur_state = {"files": dict(store.files(parent))}
+            calls2 = iter([
+                tc("b1", "practice", {"arena": "A", "seconds": 480}),  # incumbent 9.382
+                tc("b2", "write", {"path": "player.py", "content": "# r183-tie-A-only\n"}),
+                tc("b3", "practice", {"arena": "A", "seconds": 480}),  # 9.382 tie on A only (missing B)
+                tc("b4", "write", {"path": "player.py", "content": "# r183-reg\n"}),
+                tc("b5", "practice", {"arena": "A", "seconds": 480}),  # 9.121 regressed
+                tc("b6", "write", {"path": "player.py", "content": "# r183-unverified\n"}),
+                tc("b7", "submit", {"hypothesis": "h", "change": "c", "expected": "e"}),  # refused unverified final-step
+            ])
+            replies2 = iter([
+                {"report": {"outcome": "timeout", "progress": 9.382, "gains": {"drills": 8, "smelters": 1, "factories": 1, "power_gen": 29, "silicon": 17, "graphite": 4, "units": 4}, "requests": {"self": 100, "build": 50}, "accepted_actions": 50}},
+                {"report": {"outcome": "timeout", "progress": 9.382, "gains": {"drills": 8, "smelters": 1, "factories": 1, "power_gen": 29, "silicon": 17, "graphite": 5, "units": 4}, "requests": {"self": 100, "build": 50}, "accepted_actions": 50}},
+                {"report": {"outcome": "timeout", "progress": 9.121, "gains": {"drills": 8, "smelters": 1, "factories": 1, "power_gen": 29, "silicon": 17, "graphite": 1, "units": 3}, "requests": {"self": 100, "build": 50}, "accepted_actions": 50}},
+            ])
+
+            class FakeModel2:
+                def completion(self, messages, tools=None, **kw):
+                    return next(calls2)
+
+            def fake_prac2(dev, model, arena, duration, practices, st):
+                ver = st.version(dev.snapshot())
+                practices.append("p-" + ver[:6])
+                return {"version": ver, **next(replies2)}
+
+            with patch("lab.training.Worker", FakeWorker), patch("lab.training.workspace_call", fake_ws), \
+                 patch("lab.training.practice", fake_prac2), redirect_stdout(io.StringIO()):
+                with self.assertRaises(CandidateError) as ctx2:
+                    develop(store, FakeModel2(), r2, "standard", parent, "ctx", max_steps=7)
+            self.assertIn("remained unpracticed on ['B'] with 0 new milestones and no gain over incumbent", str(ctx2.exception))
+
+            # Case 3: early-inconclusive working tree at step limit (no submit, no fallback) is also rejected cleanly.
+            r3, _ = store.begin("standard")
+            cur_state = {"files": dict(store.files(parent))}
+            calls3 = iter([
+                tc("c1", "write", {"path": "player.py", "content": "# early-only-tree\n"}),
+                tc("c2", "practice", {"arena": "A", "seconds": 150}),
+            ])
+            replies3 = iter([
+                {"report": {"outcome": "timeout", "progress": 3.5, "gains": {"drills": 8, "smelters": 1, "power_gen": 29, "silicon": 20, "graphite": 4}, "requests": {"self": 100, "build": 50}, "accepted_actions": 50}},
+            ])
+
+            class FakeModel3:
+                def completion(self, messages, tools=None, **kw):
+                    return next(calls3)
+
+            def fake_prac3(dev, model, arena, duration, practices, st):
+                ver = st.version(dev.snapshot())
+                practices.append("p-" + ver[:6])
+                return {"version": ver, **next(replies3)}
+
+            with patch("lab.training.Worker", FakeWorker), patch("lab.training.workspace_call", fake_ws), \
+                 patch("lab.training.practice", fake_prac3), redirect_stdout(io.StringIO()):
+                with self.assertRaises(CandidateError) as ctx3:
+                    develop(store, FakeModel3(), r3, "standard", parent, "ctx", max_steps=2)
+            self.assertIn("early inconclusive practice", str(ctx3.exception))
+
+

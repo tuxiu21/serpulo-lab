@@ -57,7 +57,7 @@ Engineering approach:
 - Choose one concrete, testable bottleneck per round based on recent reports and practice diagnostics (e.g. working conveyors into core, power grid generation & node links, feeding smelters & unit factories, configuring unit production, commanding squads to destroy enemy defenses & cores, scaling up tech tiers). Inspect stalled buildings directly with building(x, y) during practice to verify power, items, config, and production progress.
 - Always test your final edits with practice across all eval_arenas before submitting, inspect stderr_tail / failed_actions / gains, fix bugs, and reserve steps to run sh build.sh and call submit cleanly.
 - Keep exploration brief (use game_spec for static vanilla catalog/block specs instead of overwriting player.py with throwaway probes; never leave a probe as player.py when steps run low). Prior candidates' file lists appear in recent_experiments and can be inspected with read_version; reusable generic notes/helpers (no map data) may be kept in /work.
-- Practice snapshots /work (not /tmp), builds and runs player.py in a separate container, and copies logs into /tmp/last-player.log (up to 256 KB; print short one-line records to stderr), /tmp/last-actions.jsonl (up to 512 KB), and /tmp/last-observations.jsonl (up to 512 KB; keeps first + periodic mid-match checkpoints for self/units/buildings/monitored building + recent entries per op so self polls do not evict area/building/units; entries >96 KB truncated to {t,op,request,truncated,prefix}; any truncated log file is reported in truncated_logs). Keep one-off diagnostic files in /tmp.
+- Practice snapshots /work (not /tmp), builds and runs player.py in a separate container, and copies logs into /tmp/last-player.log (up to 256 KB; print short one-line records to stderr), /tmp/last-actions.jsonl (up to 512 KB), and /tmp/last-observations.jsonl (up to 512 KB; keeps first + periodic mid-match checkpoints for self/units/buildings/monitored building + recent entries per op so self polls do not evict area/building/units; each JSONL line is {t,request,reply} with op at request["op"], and entries >96 KB are truncated to {t,op,request,truncated,prefix}; any truncated log file is reported in truncated_logs). Keep one-off diagnostic files in /tmp.
 Use the supplied native function tools one at a time. If this provider exposes text only,
 send one tool call per turn. To write source code, put WRITE and its path on the
 first line, then the complete literal file on subsequent lines. No JSON escaping or code fences
@@ -923,7 +923,7 @@ def _hard_submit_regression(cur_pracs):
 
 
 def _is_early_inconclusive_practice(p):
-    """True when practice ended before incumbent's main milestones came online and showed no gain."""
+    """True when practice ended before incumbent's main milestones came online and never proved them."""
     if p.get("unlocked"):
         return False
     prog = float(p.get("progress") or 0.0)
@@ -933,8 +933,25 @@ def _is_early_inconclusive_practice(p):
     inc_mean = float(inc_mean)
     at_t = p.get("incumbent_at_t")
     if at_t is not None:
-        return float(at_t) < inc_mean - 1.5 and prog <= float(at_t) + 0.05
+        return float(at_t) < inc_mean - 1.5 and prog < inc_mean - 1.5
     return len(p.get("not_yet_hit") or ()) >= 2 and prog < inc_mean - 1.5
+
+
+def _is_unpromising_single_arena(pracs, eval_arenas):
+    """Return missing eval arenas when a version was only practiced on a subset of arenas with 0 gain over incumbent."""
+    if len(eval_arenas) <= 1 or not pracs:
+        return []
+    missing = [a for a in eval_arenas if a not in {p["arena"] for p in pracs}]
+    if not missing:
+        return []
+    if all(
+        (p.get("incumbent_at_t") is not None or p.get("same_round_inc_prog") is not None)
+        and not p.get("unlocked")
+        and not p.get("beat_inc_at_t")
+        for p in pracs
+    ):
+        return missing
+    return []
 
 
 def _best_fallback_snapshot(candidate_snapshots, version_practices, eval_arenas):
@@ -993,8 +1010,9 @@ def _best_fallback_snapshot(candidate_snapshots, version_practices, eval_arenas)
         if (hard_collapsed or unrecovered_regs > 0) and mean_delta < 0:
             continue
         all_clean = 1 if unrecovered_regs == 0 else 0
+        promising = 0 if _is_unpromising_single_arena(pracs, eval_arenas) else 1
         rank = (
-            all_clean, meaningful_clean_arenas, clean_eval_arenas, clean_total_arenas,
+            promising, all_clean, meaningful_clean_arenas, clean_eval_arenas, clean_total_arenas,
             len(unlocked_all), mean_delta, order,
         )
         if best_rank is None or rank >= best_rank:
@@ -1679,12 +1697,20 @@ def develop(store, model, number, profile, parent, context, max_steps):
                         tested_arenas = {p["arena"] for p in cur_pracs}
                         single_arena_refused_ids.add(cur_id)
                         pending_submit_summary = (cur_id, summary)
-                        extra = (
-                            " (this is your final remaining step; if the practice passes without regression, "
-                            "the working tree will be evaluated automatically at the step limit)."
-                            if steps_left_now == 1
-                            else " before submitting (cannot override while steps remain)."
-                        )
+                        if steps_left_now == 1 and unrecovered_regs:
+                            reg_arenas = sorted({p["arena"] for p in unrecovered_regs})
+                            extra = (
+                                f" (this is your final remaining step, and arena(s) {reg_arenas} still have an "
+                                "unrecovered practice regression, so the step-limit guard will not auto-evaluate "
+                                "this tree while that regression remains)."
+                            )
+                        elif steps_left_now == 1:
+                            extra = (
+                                " (this is your final remaining step; if the practice passes without regression, "
+                                "the working tree will be evaluated automatically at the step limit)."
+                            )
+                        else:
+                            extra = " before submitting (cannot override while steps remain)."
                         raise ValueError(
                             f"refused single-arena submit: source {cur_id[:10]} was only practiced on "
                             f"{sorted(tested_arenas)} (missing eval arena(s): {missing_arenas}); run practice on "
@@ -1880,10 +1906,18 @@ def develop(store, model, number, profile, parent, context, max_steps):
                 print(f"  developer aborting stuck loop after {blocked_repeat_streak} consecutive blocked calls", flush=True)
                 break
         if stuck_abort:
-            if last_good_files is None:
+            fb_missing = []
+            if last_good_files is not None:
+                fb_id = source_id(last_good_files)
+                fb_missing = _is_unpromising_single_arena(version_practices.get(fb_id) or [], eval_arenas)
+            if last_good_files is None or fb_missing:
+                extra = (
+                    f" (only single-arena no-gain snapshot missing {fb_missing})"
+                    if fb_missing
+                    else " without a passing playable candidate"
+                )
                 raise CandidateError(
-                    f"development aborted: stuck in repeated blocked tool-call loop ({blocked_repeat_streak}x) "
-                    "without a passing playable candidate"
+                    f"development aborted: stuck in repeated blocked tool-call loop ({blocked_repeat_streak}x){extra}"
                 )
             check_general(last_good_files)
             with Worker(last_good_files) as clean:
@@ -1892,6 +1926,7 @@ def develop(store, model, number, profile, parent, context, max_steps):
                 "submission": "aborted stuck repeat loop; fell back to last passing practice snapshot",
                 "practices": practices,
             }
+        cur_id = None
         try:
             files = candidate_source(dev, parent_files)
             cur_id = source_id(files)
@@ -1907,23 +1942,18 @@ def develop(store, model, number, profile, parent, context, max_steps):
                     for p in cur_pracs
                 ):
                     raise CandidateError("working tree regressed in practice")
-                missing_end = (
-                    [a for a in eval_arenas if a not in {p["arena"] for p in cur_pracs}]
-                    if len(eval_arenas) > 1
-                    else []
-                )
-                if (
-                    cur_id in single_arena_refused_ids
-                    and missing_end
-                    and all(
-                        (p.get("incumbent_at_t") is not None or p.get("same_round_inc_prog") is not None)
-                        and not p.get("unlocked")
-                        and not p.get("beat_inc_at_t")
-                        for p in cur_pracs
-                    )
-                ):
+                if all(_is_early_inconclusive_practice(p) for p in cur_pracs):
                     raise CandidateError(
-                        f"working tree remained unpracticed on {missing_end} after single-arena submit refusal with 0 gain"
+                        "working tree only has early inconclusive practice(s) below incumbent's main milestones"
+                    )
+                missing_end = _is_unpromising_single_arena(cur_pracs, eval_arenas)
+                if missing_end:
+                    if cur_id in single_arena_refused_ids:
+                        raise CandidateError(
+                            f"working tree remained unpracticed on {missing_end} after single-arena submit refusal with 0 gain"
+                        )
+                    raise CandidateError(
+                        f"working tree remained unpracticed on {missing_end} with 0 new milestones and no gain over incumbent"
                     )
             elif last_good_files is not None:
                 raise CandidateError("working tree unverified in practice")
@@ -1934,27 +1964,20 @@ def develop(store, model, number, profile, parent, context, max_steps):
             note = "step limit reached; evaluating the last buildable working tree"
         except (ValueError, CandidateError) as error:
             fallback_blocked = False
+            fb_id = None
+            fb_missing = []
             if last_good_files is not None:
                 fb_id = source_id(last_good_files)
                 fb_pracs = version_practices.get(fb_id) or []
-                fb_missing = (
-                    [a for a in eval_arenas if a not in {p["arena"] for p in fb_pracs}]
-                    if len(eval_arenas) > 1
-                    else []
-                )
-                if (
-                    fb_id in single_arena_refused_ids
-                    and fb_missing
-                    and bool(fb_pracs)
-                    and all(
-                        (p.get("incumbent_at_t") is not None or p.get("same_round_inc_prog") is not None)
-                        and not p.get("unlocked")
-                        and not p.get("beat_inc_at_t")
-                        for p in fb_pracs
-                    )
-                ):
+                fb_missing = _is_unpromising_single_arena(fb_pracs, eval_arenas)
+                if fb_missing:
                     fallback_blocked = True
             if str(error).startswith("source unchanged") or last_good_files is None or fallback_blocked:
+                if fallback_blocked and fb_id != cur_id and not str(error).startswith("source unchanged"):
+                    raise CandidateError(
+                        f"development budget finished: {error}; fallback snapshot {fb_id[:10]} also remained "
+                        f"unpracticed on {fb_missing} with 0 new milestones and no gain over incumbent"
+                    ) from error
                 raise CandidateError(f"development budget finished: {error}") from error
             check_general(last_good_files)
             with Worker(last_good_files) as clean:
