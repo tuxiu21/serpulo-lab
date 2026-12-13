@@ -4574,5 +4574,145 @@ class TeamFilterAndSubmitHardeningTests(unittest.TestCase):
             self.assertIn("blocked duplicate practice", fb_s11["result"].get("error", ""))
             self.assertIn("already failed practice", fb_s11["result"].get("error", ""))
 
+    def test_sub_noise_enemy_damage_stays_missing_in_baseline_delta_and_unlock(self):
+        # R190/R191 pattern: sporadic 0.001..0.0023 enemy_base_damage scratches (+0.025..+0.058 progress)
+        # must NOT hide enemy_base_damage from missing_milestones, emit fake lost_milestones in
+        # _experiment_delta, or allow another sub-noise scratch to claim an unlock over the incumbent.
+        from lab.arena import summarize
+        from lab.records import Store
+        from lab.training import _experiment_delta, _incumbent_at_duration, _incumbent_baseline, develop
+
+        with tempfile.TemporaryDirectory() as temp, patch("lab.state.DATA", Path(temp)), patch("lab.training.DATA", Path(temp)):
+            store = Store()
+            self.addCleanup(store.db.close)
+            matches_dir = Path(temp) / "matches"
+
+            def write_match(mid, arena, samples):
+                d = matches_dir / mid
+                d.mkdir(parents=True, exist_ok=True)
+                rep = summarize(samples, "timeout")
+                (d / "samples.json").write_text(json.dumps(samples))
+                (d / "result.json").write_text(json.dumps({
+                    "arena": arena, "purpose": "comparison", "wave": 1, "duration": samples[-1]["t"],
+                    "requests": {"self": 100, "build": 50}, "accepted_actions": 50, "action_errors": [],
+                    **rep,
+                }))
+                return rep
+
+            base0 = {
+                "t": 0.0, "enemy_hp": 1000, "enemy_base_hp": 100000, "drills": 0, "smelters": 0,
+                "factories": 0, "reconstructors": 0, "power_gen": 0, "units": 0, "heavy": 0,
+                "silicon": 0, "graphite": 0, "titanium": 0, "lead": 0, "copper": 0, "wave": 1,
+            }
+            # Incumbent gets sub-noise ebd=0.0023 on A and ebd=0.002 on B (< 0.01 threshold)
+            inc_a_scratch = [
+                base0,
+                {**base0, "t": 240.0, "drills": 8, "smelters": 1, "factories": 1, "power_gen": 29, "silicon": 16, "graphite": 4, "units": 3},
+                {**base0, "t": 480.0, "enemy_base_hp": 99770, "drills": 8, "smelters": 1, "factories": 1, "power_gen": 29, "silicon": 16, "graphite": 4, "units": 4},
+            ]
+            inc_b_scratch = [
+                base0,
+                {**base0, "t": 240.0, "drills": 4, "smelters": 1, "factories": 1, "power_gen": 149, "graphite": 10, "units": 7},
+                {**base0, "t": 480.0, "enemy_base_hp": 99800, "drills": 4, "smelters": 1, "factories": 1, "power_gen": 149, "graphite": 10, "units": 8},
+            ]
+            cand_a_zero = [
+                base0,
+                {**base0, "t": 480.0, "drills": 8, "smelters": 1, "factories": 1, "power_gen": 29, "silicon": 16, "graphite": 4, "units": 4},
+            ]
+            cand_b_real = [
+                base0,
+                {**base0, "t": 480.0, "enemy_base_hp": 98200, "drills": 4, "smelters": 1, "factories": 1, "power_gen": 149, "graphite": 10, "units": 8},
+            ]
+            r0, parent = store.begin("standard")
+            c0 = store.version({"build.sh": "true\n", "player.py": "# prev-cand\n"})
+            ra_inc = write_match("s0-ia", "A", inc_a_scratch)
+            rb_inc = write_match("s0-ib", "B", inc_b_scratch)
+            ra_cand = write_match("s0-ca", "A", cand_a_zero)
+            rb_cand = write_match("s0-cb", "B", cand_b_real)
+            ev0 = {
+                "incumbent": {"games": 2, "wins": 0, "losses": 0, "mean_progress": round((ra_inc["progress"] + rb_inc["progress"]) / 2, 3)},
+                "candidate": {"games": 2, "wins": 0, "losses": 0, "mean_progress": round((ra_cand["progress"] + rb_cand["progress"]) / 2, 3)},
+                "matches": (["s0-ia", "s0-ib"], ["s0-ca", "s0-cb"]),
+            }
+            store.stage(r0, c0, {})
+            store.finish(r0, "rejected", {"training": ev0})
+
+            rows = store.history("standard", 10)
+            base = _incumbent_baseline(rows, parent, 999)
+            self.assertIn("enemy_base_damage", base["arenas"]["A"]["missing_milestones"])
+            self.assertNotIn("enemy_base_damage", base["arenas"]["A"]["achieved_milestones"])
+            self.assertEqual(base["arenas"]["A"]["max_enemy_base_damage"], 0.0023)
+            self.assertIn("enemy_base_damage", base["arenas"]["B"]["missing_milestones"])
+            self.assertNotIn("enemy_base_damage", base["arenas"]["B"]["achieved_milestones"])
+            self.assertEqual(base["arenas"]["B"]["max_enemy_base_damage"], 0.002)
+
+            at480_a = _incumbent_at_duration([inc_a_scratch], 480)
+            self.assertNotIn("enemy_base_damage", at480_a["achieved_milestones"])
+            at480_real = _incumbent_at_duration([cand_b_real], 480)
+            self.assertIn("enemy_base_damage", at480_real["achieved_milestones"])
+
+            delta0 = _experiment_delta(ev0)
+            self.assertNotIn("lost_milestones", delta0)
+            self.assertEqual(delta0["new_milestones"], {"B": ["enemy_base_damage"]})
+
+            class FakeWorker:
+                def __init__(self, files, **kw):
+                    pass
+                def __enter__(self):
+                    return self
+                def __exit__(self, *exc):
+                    pass
+                def snapshot(self):
+                    return dict(cur_state["files"])
+                def build(self):
+                    pass
+
+            def tc(cid, name, args):
+                return {"tool_calls": [{"id": cid, "function": {"name": name, "arguments": json.dumps(args)}}]}
+
+            def fake_ws(dev, call):
+                cur_state["files"][call["path"]] = call["content"]
+                return "saved " + call["path"]
+
+            r1, _ = store.begin("standard")
+            cur_state = {"files": dict(store.files(parent))}
+            seen = []
+            calls = iter([
+                tc("s1", "write", {"path": "player.py", "content": "# scratch-vs-real\n"}),
+                tc("s2", "practice", {"arena": "A", "seconds": 480}),  # ebd=0.0008 (< 0.01) -> NOT unlocked!
+                tc("s3", "write", {"path": "player.py", "content": "# real-dmg\n"}),
+                tc("s4", "practice", {"arena": "A", "seconds": 480}),  # ebd=0.018 (>= 0.01) -> UNLOCKED!
+                tc("s5", "practice", {"arena": "B", "seconds": 480}),  # clean B tie
+                tc("s6", "submit", {"hypothesis": "h", "change": "c", "expected": "e"}),
+            ])
+            replies = iter([
+                {"report": {"outcome": "timeout", "progress": 9.402, "enemy_base_damage": 0.0008, "gains": {"drills": 8, "smelters": 1, "factories": 1, "power_gen": 29, "silicon": 16, "graphite": 4, "units": 4}, "requests": {"self": 100, "build": 50}, "accepted_actions": 50}},
+                {"report": {"outcome": "timeout", "progress": 9.832, "enemy_base_damage": 0.018, "gains": {"drills": 8, "smelters": 1, "factories": 1, "power_gen": 29, "silicon": 16, "graphite": 4, "units": 4}, "requests": {"self": 100, "build": 50}, "accepted_actions": 50}},
+                {"report": {"outcome": "timeout", "progress": 9.07, "enemy_base_damage": 0.0, "gains": {"drills": 4, "smelters": 1, "factories": 1, "power_gen": 149, "graphite": 10, "units": 8}, "requests": {"self": 100, "build": 50}, "accepted_actions": 50}},
+            ])
+
+            class FakeModel:
+                def completion(self, messages, tools=None, **kw):
+                    seen.append([dict(m) for m in messages])
+                    return next(calls)
+
+            def fake_prac(dev, model, arena, duration, practices, st):
+                ver = st.version(dev.snapshot())
+                practices.append("p-" + ver[:6])
+                return {"version": ver, **next(replies)}
+
+            with patch("lab.training.Worker", FakeWorker), patch("lab.training.workspace_call", fake_ws), \
+                 patch("lab.training.practice", fake_prac), redirect_stdout(io.StringIO()):
+                out, _ = develop(store, FakeModel(), r1, "standard", parent, "ctx", max_steps=10)
+
+            self.assertEqual(out["player.py"], "# real-dmg\n")
+            fb_scratch = json.loads(seen[2][-1]["content"])
+            self.assertEqual(fb_scratch["result"]["baseline_delta"]["new_milestones"], [])
+            self.assertIn("enemy_base_damage", fb_scratch["result"]["baseline_delta"]["still_missing"])
+            fb_real = json.loads(seen[4][-1]["content"])
+            self.assertEqual(fb_real["result"]["baseline_delta"]["new_milestones"], ["enemy_base_damage"])
+            self.assertNotIn("enemy_base_damage", fb_real["result"]["baseline_delta"]["still_missing"])
+
+
 
 

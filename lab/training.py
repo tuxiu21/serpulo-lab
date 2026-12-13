@@ -472,6 +472,12 @@ SCORED_MILESTONES = (
     "drills", "smelters", "power_gen", "factories", "silicon", "graphite",
     "units", "heavy", "enemy_base_damage", "enemy_core_damage",
 )
+# Fractional enemy damage below these thresholds (< +0.25 progress) is stray scratch noise,
+# not a completed combat milestone; keep it in missing_milestones until meaningfully achieved.
+DAMAGE_MILESTONE_MIN = {
+    "enemy_base_damage": 0.01,
+    "enemy_core_damage": 0.0025,
+}
 
 
 def _match_report(match_id, purpose):
@@ -490,6 +496,18 @@ def _milestone_value(report, name):
         return report.get(name, 0) or 0
     gains = report.get("gains")
     return (gains.get(name, 0) or 0) if isinstance(gains, dict) else 0
+
+
+def _milestone_hit(report, name):
+    val = float(_milestone_value(report, name) or 0)
+    threshold = DAMAGE_MILESTONE_MIN.get(name, 0.0)
+    return val >= threshold if threshold > 0 else val > 0
+
+
+def _milestone_unlocked(report, name, arena_base):
+    if name in DAMAGE_MILESTONE_MIN and float((arena_base or {}).get(f"max_{name}", 0.0) or 0.0) > 0:
+        return _milestone_hit(report, name)
+    return _milestone_value(report, name) > 0
 
 
 def _incumbent_comparison(rows, parent, exclude_round, max_rounds=4):
@@ -567,7 +585,7 @@ def _incumbent_at_duration(samples_list, duration):
         reps.append(summarize(sub, "timeout"))
     if not reps:
         return None
-    achieved = [m for m in SCORED_MILESTONES if sum(_milestone_value(r, m) > 0 for r in reps) * 2 > len(reps)]
+    achieved = [m for m in SCORED_MILESTONES if sum(_milestone_hit(r, m) for r in reps) * 2 > len(reps)]
     progs = [float(r.get("progress", 0.0)) for r in reps]
     return {
         "games": len(reps),
@@ -587,8 +605,8 @@ def _incumbent_baseline(rows, parent, exclude_round):
     arenas = {}
     for arena in sorted(by_arena):
         games = [g for _, g in by_arena[arena]]
-        achieved = [m for m in SCORED_MILESTONES if any(_milestone_value(g, m) > 0 for g in games)]
-        missing = [m for m in SCORED_MILESTONES if all(_milestone_value(g, m) <= 0 for g in games)]
+        achieved = [m for m in SCORED_MILESTONES if any(_milestone_hit(g, m) for g in games)]
+        missing = [m for m in SCORED_MILESTONES if m not in achieved]
         max_gains = {}
         for g in games:
             for k, v in (g.get("gains") or {}).items():
@@ -638,8 +656,8 @@ def _experiment_delta(evaluation):
             cand_by_arena.setdefault(new["arena"], []).append(new)
     new_ms, lost_ms, arena_delta = {}, {}, {}
     for arena in sorted(set(inc_by_arena) & set(cand_by_arena)):
-        inc_hit = {m for m in SCORED_MILESTONES if any(_milestone_value(g, m) > 0 for g in inc_by_arena[arena])}
-        cand_hit = {m for m in SCORED_MILESTONES if any(_milestone_value(g, m) > 0 for g in cand_by_arena[arena])}
+        inc_hit = {m for m in SCORED_MILESTONES if any(_milestone_hit(g, m) for g in inc_by_arena[arena])}
+        cand_hit = {m for m in SCORED_MILESTONES if any(_milestone_hit(g, m) for g in cand_by_arena[arena])}
         gained = [m for m in SCORED_MILESTONES if m in cand_hit - inc_hit]
         lost = [m for m in SCORED_MILESTONES if m in inc_hit - cand_hit]
         if gained:
@@ -1428,7 +1446,7 @@ def develop(store, model, number, profile, parent, context, max_steps):
                         if arena_base:
                             inc_achieved = arena_base["achieved_milestones"]
                             inc_missing = arena_base["missing_milestones"]
-                            unlocked = [m for m in inc_missing if _milestone_value(report, m) > 0]
+                            unlocked = [m for m in inc_missing if _milestone_unlocked(report, m, arena_base)]
                             not_yet_hit = [m for m in inc_achieved if _milestone_value(report, m) <= 0]
                             still_missing = [m for m in inc_missing if m not in unlocked]
                             delta = {
