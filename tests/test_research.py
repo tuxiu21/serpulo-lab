@@ -204,6 +204,38 @@ class ResearchTests(unittest.TestCase):
         self.assertEqual(hourly_usage(self.root, now), 40)
         self.assertEqual(hourly_usage(self.root, now + 3605), 0)
 
+    def test_thoughts_saved_in_sidecar_and_served_on_demand(self):
+        from lab.dashboard import Board
+        seen_activity = {}
+        def execute(dev, call):
+            seen_activity.update(json.loads((self.root / "lead.activity").read_text()))
+            return "ok"
+        self.model.completion.side_effect = [
+            {**tool("shell", command="ls", update="查看目录"), "reasoning_content": "先检查文件再做决定"},
+            {**tool("report", text="阶段总结"), "reasoning": "已经完成验证，准备总结"}]
+        with patch("lab.research.workspace_call", execute):
+            cycle(self.store, self.model, self.args)
+        self.assertEqual(seen_activity["thought_chars"], len("先检查文件再做决定"))
+        self.assertNotIn("先检查文件再做决定", "".join(p.read_text() for p in self.root.iterdir() if p.is_file()))
+        with patch("lab.dashboard.DATA", self.root.parent.parent):
+            board = Board(SimpleNamespace(bind="127.0.0.1", profile="standard", port=8766, debug_port=8765))
+            overview_data = board.api("/api/research", {})
+            events = overview_data["projects"][0]["events"]
+            self.assertEqual([e.get("thought_chars") for e in events],
+                             [len("先检查文件再做决定"), len("已经完成验证，准备总结")])
+            self.assertNotIn("先检查文件再做决定", json.dumps(overview_data, ensure_ascii=False))
+            first = board.api("/api/research/thought", {"project": ["lead"], "session": ["1"], "step": ["1"]})
+            second = board.api("/api/research/thought", {"project": ["lead"], "session": ["1"], "step": ["2"]})
+            self.assertEqual(first["thought"], "先检查文件再做决定")
+            self.assertEqual(second["thought"], "已经完成验证，准备总结")
+            with self.assertRaises(FileNotFoundError):
+                board.api("/api/research/thought", {"project": ["lead"], "session": ["1"], "step": ["99"]})
+            for bad in ("../etc", "thoughts", "usage"):
+                with self.assertRaises(ValueError):
+                    board.api("/api/research/thought", {"project": [bad], "session": ["1"], "step": ["1"]})
+        with self.assertRaises(ValueError):
+            self.agent().delegate([{"name": "thoughts", "goal": "reserved"}])
+
 
 @unittest.skipUnless(os.environ.get("SERPULO_TEST_GAME") == "1", "requires built game images")
 class LiveResearchTest(unittest.TestCase):

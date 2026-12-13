@@ -59,8 +59,12 @@ function phase(p) {
   return p.last === "interrupted" ? "会话中断" : "最近 · " + label(p.last);
 }
 const badge = (text,cls="") => `<span class="badge ${cls}">${esc(text)}</span>`;
+const charsLabel = n => n >= 1000 ? Number((n/1000).toFixed(1)) + "k 字" : n + " 字";
 const side = source => ({source, tab:null, session:0, failures:false});
 const panes = {left:side("lead"), right:side("auto")};
+const thoughtOpen = new Set();
+const thoughtCache = new Map();
+const thoughtKey = (project, session, step) => `${project}:s${session}-${step}`;
 let data, paused = false, offline = false, zoom = "", chartMode = "model", inFlight = false;
 $("network-title").insertAdjacentHTML("afterbegin", icon("network"));
 $("analysis-title").insertAdjacentHTML("afterbegin", icon("chart"));
@@ -166,6 +170,22 @@ function panelHead(view, item, id) {
     <button class="square" data-zoom title="${action}" aria-label="${action}">${icon(zoom?"shrink":"expand")}</button>
     </div>`;
 }
+function thoughtToggle(project, session, step, chars, name = "思考") {
+  if (!chars || !session || !step) return "";
+  const tk = thoughtKey(project, session, step);
+  const open = thoughtOpen.has(tk);
+  return `<button type="button" class="thought-toggle" data-thought="${esc(tk)}" data-project="${esc(project)}" data-session="${esc(session)}" data-step="${esc(step)}" aria-expanded="${open}">
+    ${icon("down")}<span>${open ? "收起" : "展开"}${esc(name)}</span><small>${esc(charsLabel(chars))}</small></button>`;
+}
+function thoughtPanel(project, session, step, chars) {
+  if (!chars || !session || !step) return "";
+  const tk = thoughtKey(project, session, step);
+  if (!thoughtOpen.has(tk)) return "";
+  const item = thoughtCache.get(tk);
+  if (!item || item.status === "loading") return `<div class="thought-box"><div class="thought-state">加载思维链中…</div></div>`;
+  if (item.status === "error") return `<div class="thought-box"><div class="thought-state error">${esc(item.error)}</div></div>`;
+  return `<div class="thought-box"><pre class="thought-text">${esc(item.text)}</pre></div>`;
+}
 function brief(p) {
   const a = p.activity;
   const age = a ? elapsed((Date.parse(data.time)-Date.parse(a.since))/1000) : dated(p.updated);
@@ -174,10 +194,13 @@ function brief(p) {
   const caption = a?.update || latest?.update;
   const blurb = caption ? (a?.update ? "本步进展" : "上步进展") : p.name==="lead" ? "最近工具" : "研究任务";
   const message = caption || (p.name==="lead" ? (latest ? label(latest.tool) + " · " + (latest.ok?"调用完成":"调用失败") : "等待第一条记录") : p.goal);
+  const activeThought = a?.thought_chars && a?.step ? thoughtToggle(p.name, p.sessions, a.step, a.thought_chars, "本步思考") : "";
+  const activeThoughtBox = a?.thought_chars && a?.step ? thoughtPanel(p.name, p.sessions, a.step, a.thought_chars) : "";
   return `<div class="brief">
     <div class="status"><strong>${a?'<i class="lamp"></i>':""}${esc(phase(p))}</strong><small>${esc(age)}</small></div>
     <p><span>${blurb}</span>${esc(message)}</p>
-    <div class="facts">${badge("#"+p.sessions+" 会话")}${badge("步骤 "+stepText(p))}${badge(effort.toUpperCase())}</div>
+    <div class="facts">${badge("#"+p.sessions+" 会话")}${badge("步骤 "+stepText(p))}${badge(effort.toUpperCase())}${activeThought}</div>
+    ${activeThoughtBox}
     </div>`;
 }
 function feedBrief(f) {
@@ -199,21 +222,24 @@ function tabBar(view, item, tab) {
   return `<div class="tabs">${tabs.map(([key,name]) => `<button data-tab="${key}" aria-pressed="${key===tab}">${name}</button>`).join("")}
     ${filter}${tab==="steps" ? `<button data-errors aria-pressed="${view.failures}" class="square" title="只看工具失败" aria-label="只看工具失败">${icon("alert")}</button>`:""}</div>`;
 }
-function eventLine(iconName, color, title, stamp, body, meta, key) {
+function eventLine(iconName, color, title, stamp, body, meta, key, extra = "") {
   return `<div class="event ${color}" data-key="${esc(key)}">
     <span class="glyph">${icon(iconName)}</span><div class="detail">
     <div class="event-title"><b>${esc(title)}</b><time>${esc(stamp)}</time></div>
-    ${body?`<p>${esc(body)}</p>`:""}<div class="meta">${meta}</div></div></div>`;
+    ${body?`<p>${esc(body)}</p>`:""}<div class="meta">${meta}</div>${extra}</div></div>`;
 }
-function stepLine(e) {
+function stepLine(project, e) {
   const op = e.tool;
   const group = !e.ok ? "alert" : ["game","room","practice","run","close_room"].includes(op) ? "room" :
     ["read","inspect","source","game_spec","recall"].includes(op) ? "eye" :
     ["submit","delegate","adopt","report","remember"].includes(op) ? "note" : op==="shell" ? "shell" : "code";
   const title = `${label(op)}${e.ok?"":" · 失败"}`;
+  const toggle = thoughtToggle(project, e.session, e.step, e.thought_chars);
+  const box = thoughtPanel(project, e.session, e.step, e.thought_chars);
   return eventLine(group, group, title, time(e.time), [e.update,e.failure].filter(Boolean).join(" · "),
     `<span>#${esc(e.session)} · 第 ${esc(e.step)} 步</span>${badge(op)}<span>模型 ${esc(seconds(e.model_seconds))}</span>` +
-    (e.tool_seconds>=.1 ? `<span>执行 ${esc(seconds(e.tool_seconds))}</span>` : ""), `s${e.session}-${e.step}`);
+    (e.tool_seconds>=.1 ? `<span>执行 ${esc(seconds(e.tool_seconds))}</span>` : "") + toggle,
+    `s${e.session}-${e.step}`, box);
 }
 function playerLine(e,i) {
   const thinking = e.tool.startsWith("reason") || e.tool==="decision";
@@ -259,7 +285,7 @@ function timeline(view,item,tab) {
       e.tool==="decision" || e.tool.startsWith("reason"))).map(playerLine);
     empty = tab==="intent" ? "当前窗口内没有意图或推理调用" : "当前窗口内没有匹配的局内事件";
   } else if (tab==="steps") {
-    rows = item.events.filter(e=>include(e) && (!view.failures || !e.ok)).map(stepLine);
+    rows = item.events.filter(e=>include(e) && (!view.failures || !e.ok)).map(e => stepLine(item.name, e));
     empty = view.failures ? "没有失败的工具调用" : "等待工具执行完成";
   } else {
     rows = item.notes.filter(n => include(n) && (isNote(n)===(tab==="notes"))).map(noteCard);
@@ -291,7 +317,8 @@ function drawPane(id, reset) {
   const anchor = !reset && scroll.scrollTop>4 && [...scroll.children].find(el => el.offsetTop+el.offsetHeight>scroll.scrollTop);
   const delta = anchor ? anchor.offsetTop-scroll.scrollTop : 0;
   [head,summary,tabs,scroll].forEach((el,i)=>{
-    if (el.lastHTML!==parts[i] && (reset || !el.contains(document.activeElement) || el===scroll)) {
+    const editingSelect = document.activeElement?.tagName === "SELECT" && el.contains(document.activeElement);
+    if (el.lastHTML!==parts[i] && (reset || !editingSelect || el===scroll)) {
       el.innerHTML = parts[i];
       el.lastHTML = parts[i];
     }
@@ -357,6 +384,32 @@ $("workspace").addEventListener("change", event => {
     draw(id);
   }
 });
+async function toggleThought(button) {
+  const {thought: tk, project, session, step} = button.dataset;
+  if (thoughtOpen.has(tk)) {
+    thoughtOpen.delete(tk);
+    draw();
+    return;
+  }
+  thoughtOpen.add(tk);
+  const cached = thoughtCache.get(tk);
+  if (cached && (cached.status === "ready" || cached.status === "loading")) {
+    draw();
+    return;
+  }
+  thoughtCache.set(tk, {status: "loading"});
+  draw();
+  try {
+    const query = new URLSearchParams({project, session, step});
+    const response = await fetch("/api/research/thought?" + query, {cache: "no-store", signal: AbortSignal.timeout(8000)});
+    const payload = await response.json().catch(() => ({}));
+    if (!response.ok) throw Error(payload.error || "HTTP " + response.status);
+    thoughtCache.set(tk, {status: "ready", text: payload.thought || ""});
+  } catch (err) {
+    thoughtCache.set(tk, {status: "error", error: "读取思维链失败：" + (err.message || err)});
+  }
+  draw();
+}
 $("workspace").addEventListener("click", event => {
   const button = event.target.closest("button");
   if (!button) return;
@@ -364,6 +417,7 @@ $("workspace").addEventListener("click", event => {
   if (d.pick) return pick(d.pick==="lead"?"left":"right",d.pick);
   if (d.chart) { chartMode=d.chart; return drawChart(); }
   if (d.jump) return jump(d.jump);
+  if (d.thought) return toggleThought(button);
   const id = button.closest(".column")?.id;
   if ("zoom" in d) return setZoom(zoom?"":id);
   const view = panes[id];

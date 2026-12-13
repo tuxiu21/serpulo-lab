@@ -79,9 +79,22 @@ def atomic(path, value):
 
 def project_name(name):
     if (not isinstance(name, str) or not re.fullmatch("[a-zA-Z][a-zA-Z0-9_-]{0,39}", name)
-            or name in ("usage", "rooms")):
+            or name in ("usage", "rooms", "thoughts")):
         raise ValueError("use a short ASCII project identifier")
     return name
+
+
+def extract_thought(response):
+    for key in ("reasoning_content", "reasoning", "thinking"):
+        value = response.get(key)
+        if isinstance(value, str) and value.strip():
+            return value
+        if isinstance(value, list):
+            parts = [p.get("text") or p.get("content") or "" for p in value if isinstance(p, dict)]
+            text = "\n".join(p for p in parts if isinstance(p, str) and p.strip())
+            if text.strip():
+                return text
+    return ""
 
 
 def text_arg(value, limit=6000):
@@ -149,6 +162,7 @@ class Session:
         self.notes = root / (name + ".jsonl")
         self.trace = root / (name + ".events")
         self.activity = root / (name + ".activity")
+        self.thoughts = root / "thoughts" / name
         self.state = read_state(root, name) if self.path.exists() else {
             "files": initial, "base": source_id(initial), "sessions": 0, "recent": []}
         self.state["goal"] = goal
@@ -172,6 +186,18 @@ class Session:
                 fields["room"] = self.lab.path.name
             atomic(self.activity, {"pid": os.getpid(), "session": self.state["sessions"],
                                    "phase": phase, "since": timestamp(), **fields})
+
+    def save_thought(self, step, tool, effort, thought):
+        # Host-only observer sidecar: never fed back to the model, workspace container or judge.
+        if not thought:
+            return 0
+        with contextlib.suppress(OSError):
+            self.thoughts.mkdir(mode=0o700, parents=True, exist_ok=True)
+            atomic(self.thoughts / f"s{self.state['sessions']}-{step}.json", {
+                "time": timestamp(), "session": self.state["sessions"], "step": step,
+                "tool": tool, "effort": effort or "default", "thought": thought,
+            })
+        return len(thought)
 
     def record(self, kind, text):
         note = {"kind": kind, "text": text_arg(text)}
@@ -342,6 +368,8 @@ class Session:
                 messages.append(assistant)
                 op = "invalid"
                 caption = {}
+                thought = extract_thought(response)
+                thought_chars = 0
                 action_start = time.monotonic()
                 try:
                     try:
@@ -356,17 +384,23 @@ class Session:
                     if "update" in call:
                         with contextlib.suppress(ValueError, CandidateError):
                             caption["update"] = text_arg(call.pop("update"), 120).strip()
+                    thought_chars = self.save_thought(step, op, effort, thought)
+                    thought_meta = {"thought_chars": thought_chars} if thought_chars else {}
                     print(f"v2 {self.name} #{self.state['sessions']} step {step}/{budget} "
                           f"{effort} {elapsed}s {op}", flush=True)
-                    self.signal("tool", step=step, tool=op, **caption)
+                    self.signal("tool", step=step, tool=op, **caption, **thought_meta)
                     self.save(op)
                     result = self.dispatch(store, call)
                 except (LabError, ValueError, KeyError, TypeError, OSError, EOFError, subprocess.SubprocessError) as exc:
+                    if thought and not thought_chars:
+                        thought_chars = self.save_thought(step, op, effort, thought)
                     result = {"error": str(exc)[:1600] or type(exc).__name__}
                 failed = isinstance(result, dict) and "error" in result
                 info = {"session": self.state["sessions"], "step": step, "tool": op,
                         "effort": effort, "model_seconds": elapsed, "ok": not failed,
                         "tool_seconds": round(time.monotonic() - action_start, 2), **caption}
+                if thought_chars:
+                    info["thought_chars"] = thought_chars
                 if op == "room" and not failed:
                     info["room"] = self.lab.path.name
                 if op == "practice" and not failed and self.practices:

@@ -74,7 +74,7 @@ def note(row):
 
 
 def step(row):
-    out = fields(row, "time session step tool effort model_seconds tool_seconds ok update match room")
+    out = fields(row, "time session step tool effort model_seconds tool_seconds ok update match room thought_chars")
     if row.get("ok") is False:
         error = str(row.get("error", ""))
         code = re.match(r"exit (-?\d{1,5}):", error)
@@ -100,7 +100,7 @@ def project(path, running):
     pid = activity.get("pid")
     if (type(pid) is int and pid > 0 and Path(f"/proc/{pid}").is_dir()
             and activity.get("session") == state.get("sessions")):
-        result["activity"] = fields(activity, "phase since step tool update room")
+        result["activity"] = fields(activity, "phase since step tool update room thought_chars")
     return result
 
 
@@ -192,6 +192,18 @@ def snapshot(data, profile, running):
             "usage": fields(usage[-1], "time model session calls input_tokens output_tokens") if usage else {}}
 
 
+def thought(data, profile, name, session, step_no):
+    if not isinstance(name, str) or not PROJECT.fullmatch(name) or name in ("usage", "rooms", "thoughts"):
+        raise ValueError("无效的项目名称")
+    if not (type(session) is int and 1 <= session <= 1000000 and type(step_no) is int and 1 <= step_no <= 1000000):
+        raise ValueError("无效的会话或步骤编号")
+    path = data / "v2" / profile / "thoughts" / name / f"s{session}-{step_no}.json"
+    row = read(path)
+    if not row or not isinstance(row.get("thought"), str):
+        raise FileNotFoundError(path)
+    return fields(row, "time session step tool effort thought")
+
+
 class Board:
     assets = {**ASSETS, "/": ASSETS["/research"]}
 
@@ -203,6 +215,14 @@ class Board:
         self.expires = 0
 
     def api(self, path, query):
+        if path == "/api/research/thought":
+            name = query.get("project", [""])[0]
+            try:
+                session = int(query.get("session", ["0"])[0])
+                step_no = int(query.get("step", ["0"])[0])
+            except ValueError as exc:
+                raise ValueError("无效的会话或步骤编号") from exc
+            return thought(DATA, self.profile, name, session, step_no)
         if path != "/api/research":
             raise FileNotFoundError(path)
         with self.lock:

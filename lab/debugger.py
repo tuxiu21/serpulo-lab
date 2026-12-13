@@ -51,7 +51,7 @@ class Window:
         return live_game() if scope == "training" else {}
 
     def api(self, path, query):
-        if path == "/api/research":
+        if path in ("/api/research", "/api/research/thought"):
             return self.board.api(path, query)
         if path == "/api/state":
             return {"live": live_game(), "broadcast": self.broadcast.status, "interactive": self.active("interactive"),
