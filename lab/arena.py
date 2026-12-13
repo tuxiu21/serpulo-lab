@@ -1,5 +1,6 @@
 """The controller owns the stock server console. The player receives only network observations."""
 import contextlib
+import concurrent.futures
 import json
 import math
 import re
@@ -160,7 +161,7 @@ SAMPLE = """
   }
  }));
  return JSON.stringify({team:Number(own.id), players:Groups.player.size(), admins:admins,
- strict:Vars.netServer.admins.isStrict(), attack:Vars.state.rules.attackMode, wave:Vars.state.wave,
+ strict:Vars.netServer.admins.isStrict(), attack:Vars.state.rules.attackMode, infinite:Vars.state.rules.infiniteResources, wave:Vars.state.wave,
  own_hp:hp(own), enemy_hp:hp(enemy), enemy_base_hp:Math.round(enemyBaseHp),
  copper:own.items().get(Items.copper), lead:own.items().get(Items.lead),
  graphite:own.items().get(Items.graphite), silicon:own.items().get(Items.silicon),
@@ -173,7 +174,11 @@ SAMPLE = """
 
 
 class Arena:
-    def __init__(self, alias, directory, *, interactive_port=None, interactive_bind="127.0.0.1"):
+    def __init__(self, alias, directory, *, interactive_port=None, interactive_bind="127.0.0.1",
+                 mode="attack"):
+        if mode not in ("attack", "sandbox"):
+            raise ValueError("unknown game mode")
+        self.mode = mode
         self.asset, self.title = MAPS[alias]
         self.directory = directory
         self.name = docker_name("arena")
@@ -206,7 +211,7 @@ class Arena:
                 self.server.send("config name Serpulo Lab | Interactive")
             self.server.send(f'js Events.on(GameOverEvent,cons(e=>print("{self.marker}WIN "+e.winner.id))); "{self.marker}READY"')
             self.server.until(lambda s: self.marker+"READY" in s, 20)
-            self.server.send(f"host {self.title} attack")
+            self.server.send(f"host {self.title} {self.mode}")
             self.server.until(lambda s: "Opened a server" in s, 30)
             self.server.send(
                 'js __serpuloInitGenIds={}; __serpuloInitGenPos={}; '
@@ -392,6 +397,57 @@ class PlayerBroker:
         self.accepted_actions = 0
         self.latest_op = self.latest_action = None
         self.decision = None
+        self.pending = None
+        self.pool = None
+        self.remaining_tokens = 8192
+        self.remaining_chars = 216000
+
+    def close(self):
+        if self.pool:
+            self.pool.shutdown(wait=False, cancel_futures=True)
+
+    def _reason(self, q, deadline):
+        if q["op"] == "reason_poll":
+            if self.pending is None:
+                return {"error": "no pending inference"}
+            if not self.pending.done():
+                return {"pending": True}
+            pending, self.pending = self.pending, None
+            return pending.result()
+        prompt = q.get("prompt")
+        remaining = deadline - time.monotonic()
+        limit = q.get("max_tokens", 650)
+        effort = q.get("effort", getattr(self.model, "player_effort", None))
+        if effort not in (None, "none", "low", "high", "max"):
+            return {"error": "invalid effort"}
+        if not isinstance(prompt, str) or not 0 < len(prompt) <= 18000:
+            return {"error": "prompt must contain 1..18000 characters"}
+        if type(limit) is not int or not 64 <= limit <= 2048:
+            return {"error": "max_tokens must be 64..2048"}
+        if self.pending is not None:
+            return {"error": "collect pending inference with reason_poll first"}
+        if limit > self.remaining_tokens or len(prompt) > self.remaining_chars or remaining < 3:
+            return {"error": "no live inference budget left for this match",
+                    "remaining_tokens": self.remaining_tokens, "remaining_chars": self.remaining_chars}
+        self.remaining_tokens -= limit
+        self.remaining_chars -= len(prompt)
+        self.events.add("player", "请求模型判断", tool=q["op"])
+
+        def infer():
+            try:
+                options = {"reasoning_effort": effort} if effort else {}
+                text = self.model.chat([{"role": "user", "content": prompt}], max_tokens=limit,
+                                       timeout=min(18, remaining), **options)
+                return {"text": text} if text else {"error": "empty model response"}
+            except LabError as exc:
+                return {"error": str(exc)[:300]}
+
+        if q["op"] == "reason":
+            return infer()
+        if not self.pool:
+            self.pool = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+        self.pending = self.pool.submit(infer)
+        return {"pending": True, "remaining_tokens": self.remaining_tokens}
 
     def request(self, q, deadline=float("inf")):
         op = q["op"]
@@ -404,18 +460,8 @@ class PlayerBroker:
                 reply = {"accepted": True}
             else:
                 reply = {"error": "summary required"}
-        elif op == "reason" and self.model:
-            prompt = str(q.get("prompt", ""))[:18000]
-            remaining = deadline - time.monotonic()
-            if not prompt or self.calls[op] > 12 or remaining < 3:
-                reply = {"error": "no live inference budget left for this match"}
-            else:
-                self.events.add("player", "等待模型回复", tool=op, request=q)
-                try:
-                    reply = {"text": self.model.chat([{"role": "user", "content": prompt}],
-                                                     max_tokens=650, timeout=min(18, remaining))}
-                except LabError as exc:
-                    reply = {"error": str(exc)[:300]}
+        elif op in ("reason", "reason_start", "reason_poll") and self.model:
+            reply = self._reason(q, deadline)
         elif op in READS or op in ACTIONS:
             if op in ("units", "buildings") and "team" in q and q["team"] is not None:
                 team = q["team"]
@@ -516,11 +562,12 @@ def play(files, alias, seconds, purpose, model=None, abort=None):
             initial = arena.sample()
             if initial["players"] != 1 or initial["own_hp"] <= 0 or initial["enemy_hp"] <= 0:
                 raise LabError("arena must start with one player and two opposing live teams")
-            if initial["admins"] != 0 or not initial["strict"] or not initial["attack"]:
+            if initial["admins"] != 0 or not initial["strict"] or not initial["attack"] or initial.get("infinite"):
                 raise LabError("arena requires an ordinary player in a strict attack game")
             trace = stack.enter_context((directory / "trace.jsonl").open("w", buffering=1))
             stderr = stack.enter_context((directory / "player.log").open("wb"))
             broker = PlayerBroker(arena, events, model)
+            stack.callback(broker.close)
             player = Policy(worker, broker, stderr)
             stack.callback(player.close)
             start = time.monotonic()

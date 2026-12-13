@@ -80,9 +80,16 @@ class Model:
             self.token, self.expiry = token["access_token"], now + token["expires_in"]
             return self.token
 
-    def completion(self, messages, max_tokens=8192, timeout=180, tools=None, temperature=0.35):
+    def completion(self, messages, max_tokens=8192, timeout=180, tools=None, temperature=0.35,
+                   reasoning_effort=None):
         deadline = time.monotonic() + timeout
-        payload = {"model": self.model, "messages": messages, "temperature": temperature, "max_tokens": max_tokens}
+        payload = {"model": self.model, "messages": messages, "max_tokens": max_tokens}
+        if reasoning_effort:
+            if reasoning_effort not in ("none", "low", "high", "max"):
+                raise ValueError("unsupported reasoning effort")
+            payload["reasoning_effort"] = reasoning_effort
+        else:
+            payload["temperature"] = temperature
         with self._lock:
             use_tools = bool(tools and self.native_tools)
         if use_tools:
@@ -138,5 +145,5 @@ class Model:
                 time.sleep(min(min(25, 2**attempt) + random.random(), remaining - 0.5))
         raise LabError(last)
 
-    def chat(self, messages, max_tokens=3500, timeout=100):
-        return self.completion(messages, max_tokens, timeout).get("content") or ""
+    def chat(self, messages, max_tokens=3500, timeout=100, **options):
+        return self.completion(messages, max_tokens, timeout, **options).get("content") or ""

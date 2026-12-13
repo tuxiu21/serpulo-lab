@@ -105,6 +105,8 @@ class Interactive:
                         self.cancel.set()
                     if self.task:
                         self.task.join()
+                    if self.broker:
+                        self.broker.close()
                     self.events.add("system", "互动局已结束")
         except Exception as exc:
             outcome = "error"

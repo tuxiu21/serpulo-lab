@@ -49,6 +49,10 @@ def show_status(store):
         state = f"round={latest[0]['id']} {latest[0]['status']}" if latest else "no rounds yet"
         if latest and latest[0]["status"] in ("developing", "evaluating") and not active:
             state += " (controller offline)"
+        lead = DATA / "v2" / profile / "lead.json"
+        if lead.is_file():
+            record = json.loads(lead.read_text())
+            state += f"; v2 session={record['sessions']} last={record['last']} at {record['updated']}"
         rows.append(f"{profile}: champion={store.champion(profile)}; {state}")
     try:
         snapshot = json.loads((DATA / "live.json").read_text()) if active else None
@@ -83,6 +87,21 @@ def main():
     runs.add_argument("--forever", action="store_true")
     train.add_argument("--steps", type=int, default=28, help="development tool calls per round")
     train.add_argument("--jobs", type=int, default=1, help="parallel evaluation matches (1-8)")
+    v2 = sub.add_parser("v2", help="persistent autonomous research with optional delegated projects")
+    lifetime = v2.add_mutually_exclusive_group()
+    lifetime.add_argument("--sessions", type=int, default=1)
+    lifetime.add_argument("--forever", action="store_true")
+    v2.add_argument("--steps", type=int, default=24, help="lead turns per session")
+    v2.add_argument("--worker-steps", type=int, default=16)
+    v2.add_argument("--researchers", type=int, choices=range(3), default=2)
+    v2.add_argument("--jobs", type=int, default=1)
+    v2.add_argument("--hourly-tokens", type=int, default=1800000,
+                    help="pause between sessions above this rolling hourly usage (0 disables pacing)")
+    for role, default in (("lead", "max"), ("worker", "high"), ("player", "none")):
+        v2.add_argument(f"--{role}-effort", choices=("default", "none", "low", "high", "max"), default=default)
+    research = sub.add_parser("research", help="read V2 projects and reports")
+    src = sub.add_parser("import-source", help="index selected public v160.8 Java files")
+    src.add_argument("repo")
     practice = sub.add_parser("practice")
     practice.add_argument("--arena", choices=TRAINING, default="A")
     practice.add_argument("--seconds", type=int, default=40)
@@ -99,9 +118,24 @@ def main():
     debug.add_argument("--game-port", type=int, default=6568, help="personal interactive game")
     debug.add_argument("--interactive", action="store_true", help="start a personal game on launch")
     debug.add_argument("--arena", choices=TRAINING, default="A", help="initial personal game")
-    for command in (history, train, practice, rollback, debug):
+    for command in (history, train, practice, rollback, debug, v2, research):
         command.add_argument("--profile", choices=("standard", "quick"), default="standard")
     args = parser.parse_args()
+    if args.action == "import-source":
+        from .experiments import import_source
+        with exclusive("source"):
+            print("Java files:", import_source(args.repo))
+        return
+    if args.action == "research":
+        from .research import overview
+        print(json.dumps(overview(DATA / "v2" / args.profile), ensure_ascii=False, indent=2))
+        return
+    if args.action == "v2":
+        if min(args.steps, args.worker_steps, args.sessions) < 1 or not 1 <= args.jobs <= 8 or args.hourly_tokens < 0:
+            parser.error("positive sessions/steps and 1 to 8 evaluation jobs required")
+        for role in ("lead", "worker", "player"):
+            if getattr(args, role + "_effort") == "default":
+                setattr(args, role + "_effort", None)
     if args.action == "debug":
         from .debugger import serve
         ports = {args.port, args.watch_port, args.game_port}
@@ -144,7 +178,7 @@ def main():
             print("champion:", store.rollback(args.profile, args.to))
             return
         store.recover()
-        if args.action != "train":
+        if args.action not in ("train", "v2"):
             cleanup()
         if args.action == "doctor":
             with Worker(store.files(store.seed)) as w:
@@ -180,14 +214,26 @@ def main():
             return
         count = 0
         consecutive_errors = 0
-        while args.forever or count < args.rounds:
+        if args.action == "v2":
+            from .research import cycle, hourly_usage
+            model.player_effort = args.player_effort
+        while args.forever or count < (args.sessions if args.action == "v2" else args.rounds):
             if _STOP_AFTER_ROUND:
                 print("Stopping cleanly after completed round (SIGUSR1).", flush=True)
                 break
+            if args.action == "v2" and args.hourly_tokens:
+                spent = hourly_usage(DATA / "v2" / args.profile, time.time())
+                if spent >= args.hourly_tokens:
+                    print(f"v2 pacing: {spent} tokens in completed sessions this hour, checking in 60s", flush=True)
+                    time.sleep(60)
+                    continue
             count += 1
             try:
                 cleanup()
-                round_once(store, model, args.profile, args.steps, jobs=args.jobs)
+                if args.action == "v2":
+                    cycle(store, model, args)
+                else:
+                    round_once(store, model, args.profile, args.steps, jobs=args.jobs)
                 consecutive_errors = 0
             except Exception as exc:
                 if not args.forever:

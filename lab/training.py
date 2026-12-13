@@ -36,7 +36,10 @@ config(x,y,value=...): unit name (UnitFactory -> plan index), item/liquid name, 
 rotate(x,y,clockwise=True); withdraw(x,y,item,amount), deposit(x,y) require transfer range.
 command(x,y,ids=[...],attack=False,targetUnit=id?,queue=False): works on any map tile including fog; attack=True targets a visible enemy building at (x,y) if present (else moves to (x,y)), targetUnit targets a visible enemy unit id.
 decision(summary) records a short player-facing intent when your plan changes.
-reason(prompt) can ask the host model for text up to 12 times per match. Output uses the same match clock.
+reason(prompt, max_tokens=650, effort=...) asks the host model for text synchronously. Or issue reason_start
+with the same arguments and call reason_poll() later until it returns text instead of pending=true.
+One outstanding request, prompt<=18000 chars (216000 total per match), optional effort none/low/high/max, 64..2048 output tokens per
+call, sum of requested limits <=8192 per match. Game clock runs throughout. Handle errors and stale results.
 Use on-demand observations. Keep player.py running until the judge ends the match. Only SDK messages go to stdout. Debug logs go to stderr.
 Python 3.12, POSIX sh and JDK 21 are installed. Write generated binaries under build/, keep source elsewhere.
 """
@@ -367,8 +370,8 @@ def unfence(text):
     return text
 
 
-def practice(dev, model, alias, duration, practices, store):
-    files = dev.snapshot()
+def practice(dev, model, alias, duration, practices, store, *, files=None):
+    files = dev.snapshot() if files is None else files
     check_general(files)
     version = store.version(files)
     try:
@@ -2231,7 +2234,7 @@ def compare(store, model, number, versions, arenas, seconds, repeats, purpose, j
                      "matches": [[r["id"] for r in inc_reports], [r["id"] for r in cand_reports]]}
 
 
-def round_once(store, model, profile, max_steps, jobs=1):
+def round_once(store, model, profile, max_steps, jobs=1, *, submission=None):
     number, parent = store.begin(profile)
     detail = {}
     before = (model.calls, model.input_tokens, model.output_tokens)
@@ -2245,15 +2248,21 @@ def round_once(store, model, profile, max_steps, jobs=1):
         return status
     print(f"round {number} ({profile}), parent {parent}", flush=True)
     try:
-        past = store.history(profile, 3)
-        if not any(r["id"] != number and r["detail"].get("training") for r in past):
-            # A fresh starting observation. The agent chooses subsequent practice and its own subgoals.
-            report = play(store.files(parent), "A", 18, "initial-practice", model)
-            detail["reference"] = report["id"]
-            context = brief(report)
+        if submission is None:
+            past = store.history(profile, 3)
+            if not any(r["id"] != number and r["detail"].get("training") for r in past):
+                # A fresh starting observation. The agent chooses subsequent practice and its own subgoals.
+                report = play(store.files(parent), "A", 18, "initial-practice", model)
+                detail["reference"] = report["id"]
+                context = brief(report)
+            else:
+                context = "Use the previous results or request a fresh practice match."
+            files, draft = develop(store, model, number, profile, parent, context, max_steps)
         else:
-            context = "Use the previous results or request a fresh practice match."
-        files, draft = develop(store, model, number, profile, parent, context, max_steps)
+            files, draft = submission
+            check_general(files)
+            if not _has_meaningful_change(files, store.files(parent)):
+                raise CandidateError("source unchanged")
         detail.update(draft)
         candidate = store.version(files)
         store.stage(number, candidate, detail)
