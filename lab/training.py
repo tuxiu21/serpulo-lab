@@ -57,7 +57,7 @@ Engineering approach:
 - Choose one concrete, testable bottleneck per round based on recent reports and practice diagnostics (e.g. working conveyors into core, power grid generation & node links, feeding smelters & unit factories, configuring unit production, commanding squads to destroy enemy defenses & cores, scaling up tech tiers). Inspect stalled buildings directly with building(x, y) during practice to verify power, items, config, and production progress.
 - Always test your final edits with practice across all eval_arenas before submitting, inspect stderr_tail / failed_actions / gains, fix bugs, and reserve steps to run sh build.sh and call submit cleanly.
 - Keep exploration brief (use game_spec for static vanilla catalog/block specs instead of overwriting player.py with throwaway probes; never leave a probe as player.py when steps run low). Prior candidates' file lists appear in recent_experiments and can be inspected with read_version; reusable generic notes/helpers (no map data) may be kept in /work.
-- Practice snapshots /work (not /tmp), builds and runs player.py in a separate container, and copies logs into /tmp/last-player.log (up to 256 KB; print short one-line records to stderr), /tmp/last-actions.jsonl (up to 512 KB), and /tmp/last-observations.jsonl (up to 512 KB; keeps first + periodic mid-match checkpoints for self/units/buildings/monitored building + recent entries per op so self polls do not evict area/building/units; each JSONL line is {t,request,reply} with op at request["op"], and entries >96 KB are truncated to {t,op,request,truncated,prefix}; any truncated log file is reported in truncated_logs). Keep one-off diagnostic files in /tmp.
+- Practice snapshots /work (not /tmp), builds and runs player.py in a separate container, and copies logs into /tmp/last-player.log (up to 256 KB; print short one-line records to stderr), /tmp/last-actions.jsonl (up to 512 KB), and /tmp/last-observations.jsonl (up to 1 MB; keeps first + periodic mid-match checkpoints for self/units/buildings/monitored building + recent entries per op so self polls do not evict area/building/units; each JSONL line is {t,request,reply} with op at request["op"], and entries >96 KB are truncated to {t,op,request,truncated,prefix}; any truncated log file is reported in truncated_logs). Keep one-off diagnostic files in /tmp.
 Use the supplied native function tools one at a time. If this provider exposes text only,
 send one tool call per turn. To write source code, put WRITE and its path on the
 first line, then the complete literal file on subsequent lines. No JSON escaping or code fences
@@ -383,7 +383,7 @@ def practice(dev, model, alias, duration, practices, store):
     truncated_logs = {}
     for source, destination, max_bytes in (
         ("trace.jsonl", "last-actions.jsonl", 512000),
-        ("observations.jsonl", "last-observations.jsonl", 512000),
+        ("observations.jsonl", "last-observations.jsonl", 1048576),
         ("player.log", "last-player.log", 256000),
     ):
         path = directory / source
@@ -1389,14 +1389,16 @@ def develop(store, model, number, profile, parent, context, max_steps):
                     duration = max(10, min(600, int(call.get("seconds", 35))))
                     cur_ver = source_id(dev.snapshot())
                     pair = (cur_ver, call["arena"])
-                    prior_runs = practiced_pairs.get(pair, 0)
+                    prior_durs = practiced_pairs.get(pair, [])
+                    prior_runs = len(prior_durs)
+                    is_longer = bool(prior_durs) and duration >= max(prior_durs) + 60
                     if prior_runs >= 1 and cur_ver in failed_versions:
                         step_blocked = True
                         raise ValueError(
                             f"blocked duplicate practice: unchanged source {cur_ver[:10]} already failed practice on arena "
                             f"{call['arena']}; fix player.py before practicing again"
                         )
-                    if prior_runs >= 2:
+                    if prior_runs >= 3 or (prior_runs >= 2 and not is_longer):
                         step_blocked = True
                         raise ValueError(
                             f"blocked duplicate practice: unchanged source {cur_ver[:10]} already practiced {prior_runs}x "
@@ -1406,9 +1408,11 @@ def develop(store, model, number, profile, parent, context, max_steps):
                     last_workspace_ver = result["version"]
                     allowed_versions.add(result["version"])
                     pair = (result["version"], call["arena"])
-                    if practiced_pairs.get(pair, 0) >= 1:
+                    res_prior_durs = practiced_pairs.get(pair, [])
+                    res_is_longer = bool(res_prior_durs) and duration >= max(res_prior_durs) + 60
+                    if len(res_prior_durs) >= 1 and not res_is_longer:
                         result["note"] = "identical source already practiced on this arena; modify code before practicing again"
-                    practiced_pairs[pair] = practiced_pairs.get(pair, 0) + 1
+                    practiced_pairs.setdefault(pair, []).append(duration)
                     report = result.get("report", {})
                     if "error" not in report:
                         failed_versions.discard(result["version"])

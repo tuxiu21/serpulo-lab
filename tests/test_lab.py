@@ -4446,4 +4446,133 @@ class TeamFilterAndSubmitHardeningTests(unittest.TestCase):
             fb_s11 = json.loads(seen[11][-1]["content"])
             self.assertNotIn("warning", fb_s11)
 
+    def test_observations_1mb_cap_and_longer_duration_practice_dedup(self):
+        from lab.training import develop, practice as run_practice
+
+        # 1. practice() preserves full ~700 KB observations.jsonl (early t=0.35 self/area checkpoints intact),
+        #    and only truncates when exceeding the 1 MB (1048576 byte) cap.
+        with tempfile.TemporaryDirectory() as temp, patch("lab.state.DATA", Path(temp)), patch("lab.training.DATA", Path(temp)):
+            store = Store()
+            self.addCleanup(store.db.close)
+            match_id = "m-big-obs"
+            mdir = Path(temp) / "matches" / match_id
+            mdir.mkdir(parents=True)
+            early_self = json.dumps({"t": 0.35, "request": {"op": "self"}, "reply": {"x": 70, "y": 40}})
+            early_area = json.dumps({"t": 0.40, "request": {"op": "area", "x": 70, "y": 40, "radius": 12}, "reply": {"tiles": ["t"] * 500}})
+            mid_obs = json.dumps({"t": 240.0, "request": {"op": "building", "x": 66, "y": 40}, "reply": {"block": "silicon-smelter", "pad": "x" * 7000}})
+            # ~700 KB observations.jsonl (> old 512 KB cap, < new 1 MB cap).
+            obs_lines = [early_self, early_area] + [mid_obs] * 98
+            (mdir / "observations.jsonl").write_text("\n".join(obs_lines) + "\n")
+            (mdir / "trace.jsonl").write_text('{"t":1.0,"request":{"op":"build"},"reply":{"accepted":true}}\n')
+            (mdir / "player.log").write_text("ok\n")
+
+            copied = {}
+            dev = Mock()
+            dev.snapshot.return_value = {"build.sh": "true\n", "player.py": "pass\n"}
+            def fake_exec(cmd, text=""):
+                copied[cmd[-1]] = text
+                return ""
+            dev.exec.side_effect = fake_exec
+
+            fake_report = {"id": match_id, "outcome": "timeout", "progress": 9.07, "gains": {"units": 8}}
+            with patch("lab.training.play", return_value=fake_report):
+                fb = run_practice(dev, None, "B", 480, [], store)
+
+            self.assertNotIn("observations.jsonl", fb.get("truncated_logs", {}))
+            self.assertIn('"t": 0.35', copied["/tmp/last-observations.jsonl"])
+            self.assertIn('"op": "area"', copied["/tmp/last-observations.jsonl"])
+
+            # Exceeding 1 MB still reports truncated_logs["observations.jsonl"].
+            (mdir / "observations.jsonl").write_text("\n".join([early_self] + [mid_obs] * 165) + "\n")
+            with patch("lab.training.play", return_value=fake_report):
+                fb_over = run_practice(dev, None, "B", 600, [], store)
+            self.assertIn("observations.jsonl", fb_over.get("truncated_logs", {}))
+            self.assertIn("kept last", fb_over["truncated_logs"]["observations.jsonl"])
+
+        # 2. develop() allows meaningfully longer (+60s) identical-source verification (e.g. 120s->240s->480s)
+        #    without false duplicate warning/blocking, caps total runs at 3, still warns/blocks same-duration
+        #    repeats, and still immediately blocks retries of failed sources even at longer duration.
+        with tempfile.TemporaryDirectory() as temp, patch("lab.state.DATA", Path(temp)), patch("lab.training.DATA", Path(temp)):
+            store = Store()
+            self.addCleanup(store.db.close)
+            parent = store.champion("standard")
+
+            class FakeWorker:
+                def __init__(self, files, **kw):
+                    pass
+                def __enter__(self):
+                    return self
+                def __exit__(self, *exc):
+                    pass
+                def snapshot(self):
+                    return dict(cur_state["files"])
+                def build(self):
+                    pass
+
+            def tc(cid, name, args):
+                return {"tool_calls": [{"id": cid, "function": {"name": name, "arguments": json.dumps(args)}}]}
+
+            def fake_ws(dev, call):
+                cur_state["files"][call["path"]] = call["content"]
+                return "saved " + call["path"]
+
+            r1, _ = store.begin("standard")
+            cur_state = {"files": dict(store.files(parent))}
+            seen = []
+            calls = iter([
+                tc("s1", "write", {"path": "player.py", "content": "# v-long\n"}),
+                tc("s2", "practice", {"arena": "A", "seconds": 120}),   # 1st on A (ok)
+                tc("s3", "practice", {"arena": "A", "seconds": 240}),   # +120s longer (ok, NO duplicate note)
+                tc("s4", "practice", {"arena": "A", "seconds": 480}),   # +240s longer (ok, NO duplicate note)
+                tc("s5", "practice", {"arena": "A", "seconds": 600}),   # 4th on (v, A) -> blocked (hard cap 3)
+                tc("s6", "practice", {"arena": "B", "seconds": 240}),   # 1st on B (ok)
+                tc("s7", "practice", {"arena": "B", "seconds": 250}),   # +10s (< 60s) -> warns identical source
+                tc("s8", "practice", {"arena": "B", "seconds": 260}),   # 3rd (< 60s longer) -> blocked duplicate practice
+                tc("s9", "write", {"path": "player.py", "content": "# v-crash\n"}),
+                tc("s10", "practice", {"arena": "A", "seconds": 240}),  # crashes
+                tc("s11", "practice", {"arena": "A", "seconds": 480}),  # longer retry of failed source -> blocked!
+                tc("s12", "write", {"path": "player.py", "content": "# v-long\n"}),
+                tc("s13", "submit", {"hypothesis": "h", "change": "c", "expected": "e"}),
+            ])
+            replies = iter([
+                {"report": {"outcome": "timeout", "progress": 8.0, "gains": {"drills": 4}, "requests": {"self": 20, "build": 10}, "accepted_actions": 10}},
+                {"report": {"outcome": "timeout", "progress": 9.1, "gains": {"drills": 4, "units": 3}, "requests": {"self": 40, "build": 20}, "accepted_actions": 20}},
+                {"report": {"outcome": "timeout", "progress": 9.5, "gains": {"drills": 4, "units": 4}, "requests": {"self": 80, "build": 40}, "accepted_actions": 40}},
+                {"report": {"outcome": "timeout", "progress": 9.0, "gains": {"drills": 4, "units": 7}, "requests": {"self": 40, "build": 20}, "accepted_actions": 20}},
+                {"report": {"outcome": "timeout", "progress": 9.0, "gains": {"drills": 4, "units": 7}, "requests": {"self": 40, "build": 20}, "accepted_actions": 20}},
+                {"report": {"error": "player crashed"}},
+            ])
+
+            class FakeModel:
+                def completion(self, messages, tools=None, **kw):
+                    seen.append([dict(m) for m in messages])
+                    return next(calls)
+
+            def fake_prac(dev, model, arena, duration, practices, st):
+                ver = st.version(dev.snapshot())
+                practices.append("p-" + ver[:6])
+                return {"version": ver, **next(replies)}
+
+            with patch("lab.training.Worker", FakeWorker), patch("lab.training.workspace_call", fake_ws), \
+                 patch("lab.training.practice", fake_prac), redirect_stdout(io.StringIO()):
+                out, _ = develop(store, FakeModel(), r1, "standard", parent, "ctx", max_steps=20)
+
+            self.assertEqual(out["player.py"], "# v-long\n")
+            fb_s3 = json.loads(seen[3][-1]["content"])
+            self.assertNotIn("identical source already practiced", fb_s3["result"].get("note", ""))
+            self.assertNotIn("identical source already practiced", fb_s3.get("warning", ""))
+            fb_s4 = json.loads(seen[4][-1]["content"])
+            self.assertNotIn("error", fb_s4["result"])
+            self.assertNotIn("identical source already practiced", fb_s4["result"].get("note", ""))
+            fb_s5 = json.loads(seen[5][-1]["content"])
+            self.assertIn("blocked duplicate practice", fb_s5["result"].get("error", ""))
+            fb_s7 = json.loads(seen[7][-1]["content"])
+            self.assertIn("identical source already practiced", fb_s7["result"].get("note", ""))
+            fb_s8 = json.loads(seen[8][-1]["content"])
+            self.assertIn("blocked duplicate practice", fb_s8["result"].get("error", ""))
+            fb_s11 = json.loads(seen[11][-1]["content"])
+            self.assertIn("blocked duplicate practice", fb_s11["result"].get("error", ""))
+            self.assertIn("already failed practice", fb_s11["result"].get("error", ""))
+
+
 
