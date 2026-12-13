@@ -1,7 +1,9 @@
 """Persistent V2 research. A session is a compute slice, never a promotion deadline."""
 import concurrent.futures
 import contextlib
+import copy
 import json
+import os
 import re
 import subprocess
 import time
@@ -27,7 +29,9 @@ Your private /work persists across sessions as UTF-8 text files including unfini
 total, 160kB/file; build/ and caches excluded). Keep build.sh and player.py present. Keep any private
 research tools and notes under research/; everything else is the playable snapshot. /tmp is temporary.
 Exercise any tools you want. One tool per message. If tool calling is unavailable, output a single JSON
-object with "tool" and its named arguments. A plain final answer or report ends this slice and is saved
+object with "tool" and its named arguments. Include a short public 'update' in Chinese with each tool:
+the observable result or the purpose of this action (one sentence, up to 120 characters). No private
+reasoning, code, map details or coordinates. A plain final answer or report ends this slice and is saved
 for next time. Record general conclusions and next steps. Timed practices and rooms cannot promote.
 practice copies your latest diagnostics to /tmp/last-player.log, /tmp/last-actions.jsonl and
 /tmp/last-observations.jsonl (bounded JSONL with t, request, reply or truncated preview). Use shell for analysis.
@@ -40,7 +44,7 @@ workspaces; new names fork your current playable files. Review results before se
 Only submit a tested general player when ready. Submission ends this slice and invokes the independent judge.
 Rejection never rolls back your workspace. You may fetch files from 'champion' to undo a change.
 """
-COMMON = [t for t in DEV_TOOLS if t["function"]["name"] in WORKSPACE_TOOLS | {"practice", "game_spec"}] + [
+COMMON = [copy.deepcopy(t) for t in DEV_TOOLS if t["function"]["name"] in WORKSPACE_TOOLS | {"practice", "game_spec"}] + [
     function("source", "Search public v160.8 Java by literal query or read exact returned path. start is 1-based.",
              required=[], query="string", path="string", start="integer"),
     function("room", "Open/reset private persistent game within this session. mode attack or vanilla sandbox.",
@@ -61,7 +65,10 @@ DELEGATE = function("delegate", "Start or resume independent projects. Each task
 DELEGATE["function"]["parameters"]["properties"]["tasks"]["items"] = {
     "type": "object", "required": ["name", "goal"],
     "properties": {"name": {"type": "string"}, "goal": {"type": "string"}}}
-LEAD_TOOLS = COMMON + [DELEGATE, next(t for t in DEV_TOOLS if t["function"]["name"] == "submit")]
+LEAD_TOOLS = COMMON + [DELEGATE, copy.deepcopy(next(t for t in DEV_TOOLS if t["function"]["name"] == "submit"))]
+for schema in LEAD_TOOLS:
+    schema["function"]["parameters"]["properties"]["update"] = {
+        "type": "string", "description": "Public progress caption in Chinese."}
 
 
 def atomic(path, value):
@@ -141,6 +148,7 @@ class Session:
         self.path = root / (name + ".json")
         self.notes = root / (name + ".jsonl")
         self.trace = root / (name + ".events")
+        self.activity = root / (name + ".activity")
         self.state = read_state(root, name) if self.path.exists() else {
             "files": initial, "base": source_id(initial), "sessions": 0, "recent": []}
         self.state["goal"] = goal
@@ -154,9 +162,20 @@ class Session:
         self.state.update(last=action, updated=timestamp())
         atomic(self.path, self.state)
 
+    def signal(self, phase, **fields):
+        # Ephemeral observer data never enters the next model turn or the judge.
+        with contextlib.suppress(OSError):
+            if phase is None:
+                self.activity.unlink(missing_ok=True)
+                return
+            if self.lab.broker and (phase == "model" or fields.get("tool") in ("game", "run")):
+                fields["room"] = self.lab.path.name
+            atomic(self.activity, {"pid": os.getpid(), "session": self.state["sessions"],
+                                   "phase": phase, "since": timestamp(), **fields})
+
     def record(self, kind, text):
         note = {"kind": kind, "text": text_arg(text)}
-        journal(self.notes, note)
+        journal(self.notes, {"session": self.state["sessions"], **note})
         self.state["recent"] = (self.state["recent"] + [note])[-6:]
         if kind == "report":
             self.state["report"] = text
@@ -195,6 +214,8 @@ class Session:
             except (LabError, OSError, ValueError, TimeoutError, EOFError, subprocess.SubprocessError) as err:
                 agent.save("interrupted")
                 return {"error": str(err)[:500], "workspace_retained": True}
+            finally:
+                agent.signal(None)
         with concurrent.futures.ThreadPoolExecutor(max_workers=len(goals)) as pool:
             return dict(zip(goals, pool.map(work, goals)))
 
@@ -284,7 +305,9 @@ class Session:
             "You are an independent researcher. Pursue the assigned goal. Keep your own changes and "
             "report findings, evidence, uncertainties and relevant filenames to the lead. You cannot submit.")
         self.state["sessions"] += 1
+        self.state.update(budget=budget, effort=effort, started=timestamp())
         self.save("starting")
+        self.signal("starting")
         payload = {**context, "name": self.name, "goal": self.state["goal"],
                    "session": self.state["sessions"], "champion": source_id(self.champion),
                    "files": sorted(self.state["files"]), "latest_report": self.state.get("report"),
@@ -304,6 +327,7 @@ class Session:
                 # Trim whole turns only. Never leave an orphaned tool result.
                 while len(messages) > 6 and sum(len(str(x)) for x in messages[2:]) > 95000:
                     del messages[2:4]
+                self.signal("model", step=step)
                 start = time.monotonic()
                 response = self.model.completion(messages, tools=tools, max_tokens=16384,
                                                  timeout=210, reasoning_effort=effort)
@@ -317,6 +341,8 @@ class Session:
                         assistant["reasoning_content"] = response["reasoning_content"]
                 messages.append(assistant)
                 op = "invalid"
+                caption = {}
+                action_start = time.monotonic()
                 try:
                     try:
                         call = model_call(assistant, native)
@@ -327,15 +353,22 @@ class Session:
                     if not isinstance(call.get("tool"), str) or call["tool"] not in {t["function"]["name"] for t in tools}:
                         raise ValueError("unknown tool")
                     op = call["tool"]
+                    if "update" in call:
+                        with contextlib.suppress(ValueError, CandidateError):
+                            caption["update"] = text_arg(call.pop("update"), 120).strip()
                     print(f"v2 {self.name} #{self.state['sessions']} step {step}/{budget} "
                           f"{effort} {elapsed}s {op}", flush=True)
+                    self.signal("tool", step=step, tool=op, **caption)
                     self.save(op)
                     result = self.dispatch(store, call)
                 except (LabError, ValueError, KeyError, TypeError, OSError, EOFError, subprocess.SubprocessError) as exc:
                     result = {"error": str(exc)[:1600] or type(exc).__name__}
                 failed = isinstance(result, dict) and "error" in result
                 info = {"session": self.state["sessions"], "step": step, "tool": op,
-                        "effort": effort, "model_seconds": elapsed, "ok": not failed}
+                        "effort": effort, "model_seconds": elapsed, "ok": not failed,
+                        "tool_seconds": round(time.monotonic() - action_start, 2), **caption}
+                if op == "room" and not failed:
+                    info["room"] = self.lab.path.name
                 if op == "practice" and not failed and self.practices:
                     info["match"] = self.practices[-1]
                 if failed:
@@ -354,6 +387,7 @@ class Session:
                 messages.append(msg)
             if not self.done:
                 # Preserve a handoff even when the final tool consumed the full slice.
+                self.signal("handoff", step=budget)
                 summary = self.model.chat([*messages, {"role": "user", "content":
                     "Session over. Write a concise general handoff: findings, failures, next experiment, "
                     "changed files. No tool call, map details or coordinates."}],
@@ -382,6 +416,7 @@ def cycle(store, model, args):
         print(f"v2 starting session {lead.state['sessions'] + 1}, champion={version}", flush=True)
         lead.run({"profile": args.profile, "projects": projects, **history(store, args.profile)})
         if lead.submission:
+            lead.signal("evaluating")
             status = round_once(store, model, args.profile, 0, jobs=args.jobs, submission=lead.submission)
             row = store.history(args.profile, 1)[0]
             lead.record("evaluation", compact({"round": row["id"], "status": status,
@@ -389,6 +424,7 @@ def cycle(store, model, args):
             return status
         return "research"
     finally:
+        lead.signal(None)
         usage = [a-b for a,b in zip((model.calls, model.input_tokens, model.output_tokens), start)]
         journal(root / "usage.jsonl", {"session": lead.state["sessions"], "model": model.model,
                 "calls": usage[0], "input_tokens": usage[1], "output_tokens": usage[2]})

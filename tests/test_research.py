@@ -98,6 +98,25 @@ class ResearchTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.agent("first").dispatch(self.store, {"tool": "submit"})
 
+    def test_public_updates_are_optional_and_separate_from_tool_inputs(self):
+        def execute(dev, call):
+            self.assertEqual(call, {"tool": "shell", "command": "secret-command"})
+            activity = json.loads((self.root / "lead.activity").read_text())
+            self.assertEqual((activity["phase"], activity["step"], activity["update"]), ("tool", 1, "测试接口"))
+        self.model.completion.side_effect = [
+            {**tool("shell", command="secret-command", update="测试接口"), "reasoning_content": "private-token"},
+            tool("remember", text="done", update="SaltFlats"), tool("report", text="result", update=123)]
+        with patch("lab.research.workspace_call", execute):
+            cycle(self.store, self.model, self.args)
+        self.assertFalse((self.root / "lead.activity").exists())
+        trace = (self.root / "lead.events").read_text()
+        rows = [json.loads(line) for line in trace.splitlines()]
+        self.assertEqual([e.get("update") for e in rows], ["测试接口", None, None])
+        self.assertTrue(all(e["ok"] and e["tool_seconds"] >= 0 for e in rows))
+        self.assertNotIn("secret-command", trace)
+        self.assertNotIn("private-token", trace)
+        self.assertEqual(json.loads((self.root / "lead.jsonl").read_text().splitlines()[0])["session"], 1)
+
     def test_budget_saves_handoff_and_never_auto_submits(self):
         self.model.completion.return_value = tool("remember", text="not finished")
         self.model.chat.return_value = "Resume at test 2."
