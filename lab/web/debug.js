@@ -417,6 +417,10 @@ async function tick() {
   try {
     const previous = current().id;
     state = await api("/api/state");
+    // Older, still-running debug windows can link to the standalone V2 observer.
+    const board = new URL(state.research || "/", location.href);
+    if (!state.research) board.port = "8766";
+    $("research-link").href = board.href;
     $("connection").textContent = "本机已连接";
     $("connection").className = "ok";
     if (Date.now() - listStamp > 6000 || previous !== current().id) await refreshList();

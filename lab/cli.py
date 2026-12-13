@@ -100,6 +100,10 @@ def main():
     for role, default in (("lead", "max"), ("worker", "high"), ("player", "none")):
         v2.add_argument(f"--{role}-effort", choices=("default", "none", "low", "high", "max"), default=default)
     research = sub.add_parser("research", help="read V2 projects and reports")
+    board = sub.add_parser("dashboard", help="serve only the read-only V2 research dashboard")
+    board.add_argument("--bind", default="127.0.0.1")
+    board.add_argument("--port", type=int, default=8766)
+    board.add_argument("--debug-port", type=int, help="include a link to an existing debug window")
     src = sub.add_parser("import-source", help="index selected public v160.8 Java files")
     src.add_argument("repo")
     practice = sub.add_parser("practice")
@@ -118,7 +122,7 @@ def main():
     debug.add_argument("--game-port", type=int, default=6568, help="personal interactive game")
     debug.add_argument("--interactive", action="store_true", help="start a personal game on launch")
     debug.add_argument("--arena", choices=TRAINING, default="A", help="initial personal game")
-    for command in (history, train, practice, rollback, debug, v2, research):
+    for command in (history, train, practice, rollback, debug, v2, research, board):
         command.add_argument("--profile", choices=("standard", "quick"), default="standard")
     args = parser.parse_args()
     if args.action == "import-source":
@@ -136,6 +140,12 @@ def main():
         for role in ("lead", "worker", "player"):
             if getattr(args, role + "_effort") == "default":
                 setattr(args, role + "_effort", None)
+    if args.action == "dashboard":
+        from .debugger import serve_board
+        if not 1 <= args.port <= 65535 or (args.debug_port is not None and not 1 <= args.debug_port <= 65535):
+            parser.error("choose a port between 1 and 65535")
+        serve_board(args)
+        return
     if args.action == "debug":
         from .debugger import serve
         ports = {args.port, args.watch_port, args.game_port}

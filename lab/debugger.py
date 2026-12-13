@@ -6,19 +6,23 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlsplit
 
 from .common import DATA, ROOT, TRAINING, LabError
+from .dashboard import ASSETS as RESEARCH_ASSETS, Board
 from .interactive import Interactive
 from .mirror import Broadcast, live_game
 from .records import records, timeline
 from .sandbox import DEBUG_OWNER, remove_owned
 from .state import Store
 
-ASSETS = {"/": ("index.html", "text/html"), "/debug.js": ("debug.js", "text/javascript"),
+ASSETS = {**RESEARCH_ASSETS, "/": ("index.html", "text/html"), "/debug.js": ("debug.js", "text/javascript"),
           "/debug.css": ("debug.css", "text/css")}
 
 
 class Window:
+    assets = ASSETS
+
     def __init__(self, args):
         self.args = args
+        self.board = Board(args)
         self.bind = getattr(args, "bind", "127.0.0.1")
         self.directory = DATA / "debug"
         self.directory.mkdir(parents=True, exist_ok=True)
@@ -47,9 +51,11 @@ class Window:
         return live_game() if scope == "training" else {}
 
     def api(self, path, query):
+        if path == "/api/research":
+            return self.board.api(path, query)
         if path == "/api/state":
             return {"live": live_game(), "broadcast": self.broadcast.status, "interactive": self.active("interactive"),
-                    "watchPort": self.args.watch_port, "gamePort": self.args.game_port}
+                    "watchPort": self.args.watch_port, "gamePort": self.args.game_port, "research": "/research"}
         if path == "/api/history":
             scope = query.get("scope", ["training"])[0]
             return records(scope, query.get("before", [None])[0], self.active(scope))
@@ -113,8 +119,9 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_data(403, {"error": "请使用本机窗口地址"})
         url = urlsplit(self.path)
         try:
-            if url.path in ASSETS:
-                name, mime = ASSETS[url.path]
+            assets = getattr(self.server.window, "assets", ASSETS)
+            if url.path in assets:
+                name, mime = assets[url.path]
                 return self.send_data(200, (ROOT / "lab/web" / name).read_bytes(), mime)
             self.send_data(200, self.server.window.api(url.path, parse_qs(url.query)))
         except FileNotFoundError:
@@ -126,7 +133,7 @@ class Handler(BaseHTTPRequestHandler):
         origin = self.headers.get("Origin")
         if not self.local_request() or origin and origin != "http://" + self.headers["Host"]:
             return self.send_data(403, {"error": "只接受本机窗口操作"})
-        if self.path != "/api/interactive":
+        if self.path != "/api/interactive" or not hasattr(self.server.window, "interact"):
             return self.send_data(405, {"error": "此入口只读"})
         if self.headers.get_content_type() != "application/json":
             return self.send_data(415, {"error": "需要 JSON 请求"})
@@ -139,6 +146,13 @@ class Handler(BaseHTTPRequestHandler):
             self.send_data(400, {"error": str(exc)})
         except LabError as exc:
             self.send_data(409, {"error": str(exc)})
+
+
+def serve_board(args):
+    with ThreadingHTTPServer((args.bind, args.port), Handler) as server:
+        server.window = Board(args)
+        print(f"V2 研究看板 http://{args.bind}:{args.port}/", flush=True)
+        server.serve_forever()
 
 
 def serve(args):

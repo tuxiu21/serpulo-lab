@@ -1,0 +1,51 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width,initial-scale=1">
+    <meta name="color-scheme" content="dark">
+    <title>研究看板 · Serpulo Lab</title>
+    <link rel="icon" href="data:,">
+    <link rel="stylesheet" href="/research.css">
+    <script src="/research.js" defer></script>
+  </head>
+  <body>
+    <header>
+      <div class="wrap bar">
+        <div class="brand">
+          <svg viewBox="0 0 36 36" fill="none" aria-hidden="true">
+            <path fill="currentColor" d="m18 1 15 8.5-6.5 3.8L18 8.5 9.5 13.3 3 9.5zM3 12.5l13.5 7.8V35L3 27.2zm30 0v14.7L19.5 35V20.3z"/>
+            <path fill="currentColor" opacity=".5" d="m18 11.5 6 3.5-6 3.5-6-3.5z"/>
+          </svg>
+          Serpulo Lab
+        </div>
+        <div class="brand-sub">研究看板 <b>V2</b></div>
+        <div class="controls">
+          <span id="sync" role="status">连接中</span>
+          <button id="pause" aria-label="暂停刷新" title="仅暂停看板刷新，不影响训练" disabled>暂停刷新</button>
+          <a id="debug" hidden target="_blank" rel="noopener">对局调试 ↗</a>
+        </div>
+      </div>
+    </header>
+    <main class="wrap">
+      <div id="overview"></div>
+      <div id="warning" role="alert" hidden></div>
+      <section id="empty">连接研究控制器…</section>
+      <div id="workspace" hidden>
+        <aside>
+          <section class="panel network">
+            <div class="heading"><h2 id="network-title">研究网络</h2><small id="team"></small></div>
+            <div id="tree"></div>
+          </section>
+          <section class="panel analysis">
+            <div class="heading"><h2 id="analysis-title">步骤分析</h2><small id="analysis-owner"></small></div>
+            <div id="chart"></div>
+          </section>
+        </aside>
+        <section class="panel column" id="left" aria-label="左栏分析"></section>
+        <section class="panel column" id="right" aria-label="右栏分析"></section>
+      </div>
+      <footer><span>只读观测 · 工具事件、模型主动撰写的进展与报告、玩家意图</span><span id="scope"></span></footer>
+    </main>
+  </body>
+</html>
