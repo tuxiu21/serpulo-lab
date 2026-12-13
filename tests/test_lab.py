@@ -4327,4 +4327,123 @@ class TeamFilterAndSubmitHardeningTests(unittest.TestCase):
                     develop(store, FakeModel3(), r3, "standard", parent, "ctx", max_steps=2)
             self.assertIn("early inconclusive practice", str(ctx3.exception))
 
+    def test_blind_practice_streak_survives_short_eval_tie_and_resets_on_log_inspection(self):
+        # R184 pattern: B@240s incumbent max is 8.932 while eval@480s is 9.07.
+        # Scoring 9.07 in 240s with 0 unlocked milestones must NOT falsely reset blind_practice_streak;
+        # at >=4 consecutive blind practices it warns with short_tie_note + log inspection instructions,
+        # and inspecting /tmp/last-actions.jsonl via shell (or exceeding eval@480s) resets the streak cleanly.
+        with tempfile.TemporaryDirectory() as temp, patch("lab.state.DATA", Path(temp)), patch("lab.training.DATA", Path(temp)):
+            store = Store()
+            self.addCleanup(store.db.close)
+            matches_dir = Path(temp) / "matches"
+
+            def write_match(mid, arena, samples):
+                d = matches_dir / mid
+                d.mkdir(parents=True, exist_ok=True)
+                rep = summarize(samples, "timeout")
+                (d / "samples.json").write_text(json.dumps(samples))
+                (d / "result.json").write_text(json.dumps({
+                    "arena": arena, "purpose": "comparison", "wave": 1, "duration": samples[-1]["t"],
+                    "requests": {"self": 100, "build": 50}, "accepted_actions": 50, "action_errors": [],
+                    **rep,
+                }))
+                return rep
+
+            base0 = {"t": 0.0, "enemy_hp": 1000, "enemy_base_hp": 300000, "drills": 0, "smelters": 0, "factories": 0, "reconstructors": 0, "power_gen": 0, "units": 0, "heavy": 0, "silicon": 0, "graphite": 0, "titanium": 0, "lead": 0, "copper": 0, "wave": 1}
+            inc_a = [
+                base0,
+                {**base0, "t": 240.0, "drills": 8, "smelters": 1, "factories": 1, "power_gen": 29, "silicon": 17, "graphite": 4, "units": 3},
+                {**base0, "t": 480.0, "drills": 8, "smelters": 1, "factories": 1, "power_gen": 29, "silicon": 17, "graphite": 4, "units": 4},
+            ]
+            inc_b = [
+                base0,
+                {**base0, "t": 240.0, "drills": 4, "smelters": 1, "factories": 1, "power_gen": 149, "graphite": 10, "units": 7},
+                {**base0, "t": 480.0, "drills": 4, "smelters": 1, "factories": 1, "power_gen": 149, "graphite": 10, "units": 8},
+            ]
+            r0, parent = store.begin("standard")
+            c0 = store.version({"build.sh": "true\n", "player.py": "# prev\n"})
+            ra = write_match("n0-oA", "A", inc_a)
+            rb = write_match("n0-oB", "B", inc_b)
+            store.stage(r0, c0, {})
+            store.finish(r0, "rejected", {
+                "reason": "Candidate did not improve the matched comparison",
+                "training": {
+                    "incumbent": {"games": 2, "wins": 0, "losses": 0, "mean_progress": round((ra["progress"] + rb["progress"]) / 2, 3)},
+                    "candidate": {"games": 2, "wins": 0, "losses": 0, "mean_progress": round((ra["progress"] + rb["progress"]) / 2, 3)},
+                    "matches": (["n0-oA", "n0-oB"], ["n0-oA", "n0-oB"]),
+                },
+            })
+
+            class FakeWorker:
+                def __init__(self, files, **kw):
+                    pass
+                def __enter__(self):
+                    return self
+                def __exit__(self, *exc):
+                    pass
+                def snapshot(self):
+                    return dict(cur_state["files"])
+                def build(self):
+                    pass
+
+            def tc(cid, name, args):
+                return {"tool_calls": [{"id": cid, "function": {"name": name, "arguments": json.dumps(args)}}]}
+
+            def fake_ws(dev, call):
+                if call["tool"] == "shell":
+                    return "ok"
+                cur_state["files"][call["path"]] = call["content"]
+                return "saved " + call["path"]
+
+            r1, _ = store.begin("standard")
+            cur_state = {"files": dict(store.files(parent))}
+            seen = []
+            calls = iter([
+                tc("s1", "write", {"path": "player.py", "content": "# v1\n"}),
+                tc("s2", "practice", {"arena": "A", "seconds": 240}),  # 9.121 -> blind=1
+                tc("s3", "practice", {"arena": "B", "seconds": 240}),  # 9.07 (beats at_t 8.932, ties eval 9.07) -> blind=2
+                tc("s4", "write", {"path": "player.py", "content": "# v2\n"}),
+                tc("s5", "practice", {"arena": "B", "seconds": 240}),  # 8.932 -> blind=3
+                tc("s6", "write", {"path": "player.py", "content": "# v3\n"}),
+                tc("s7", "practice", {"arena": "B", "seconds": 240}),  # 9.07 -> blind=4 (fires with short_tie_note!)
+                tc("s8", "shell", {"command": "head -n 5 /tmp/last-actions.jsonl"}),  # resets blind=0!
+                tc("s9", "write", {"path": "player.py", "content": "# v4\n"}),
+                tc("s10", "practice", {"arena": "B", "seconds": 240}),  # 8.932 -> blind=1 (no blind warning!)
+                tc("s11", "practice", {"arena": "A", "seconds": 240}),  # 9.55 (> eval 9.382) -> resets both streaks!
+                tc("s12", "submit", {"hypothesis": "h", "change": "c", "expected": "e"}),
+            ])
+            replies = iter([
+                {"report": {"outcome": "timeout", "progress": 9.121, "gains": {"drills": 8, "smelters": 1, "factories": 1, "power_gen": 29, "silicon": 17, "graphite": 4, "units": 3}, "requests": {"self": 100, "build": 50}, "accepted_actions": 50}},
+                {"report": {"outcome": "timeout", "progress": 9.07, "gains": {"drills": 4, "smelters": 1, "factories": 1, "power_gen": 149, "graphite": 10, "units": 8}, "requests": {"self": 100, "build": 50}, "accepted_actions": 50}},
+                {"report": {"outcome": "timeout", "progress": 8.932, "gains": {"drills": 4, "smelters": 1, "factories": 1, "power_gen": 149, "graphite": 10, "units": 7}, "requests": {"self": 100, "build": 50}, "accepted_actions": 50}},
+                {"report": {"outcome": "timeout", "progress": 9.07, "gains": {"drills": 4, "smelters": 1, "factories": 1, "power_gen": 149, "graphite": 12, "units": 8}, "requests": {"self": 100, "build": 50}, "accepted_actions": 50}},
+                {"report": {"outcome": "timeout", "progress": 8.932, "gains": {"drills": 4, "smelters": 1, "factories": 1, "power_gen": 149, "graphite": 10, "units": 7}, "requests": {"self": 100, "build": 50}, "accepted_actions": 50}},
+                {"report": {"outcome": "timeout", "progress": 9.55, "gains": {"drills": 8, "smelters": 1, "factories": 1, "power_gen": 29, "silicon": 17, "graphite": 4, "units": 5}, "requests": {"self": 100, "build": 50}, "accepted_actions": 50}},
+            ])
+
+            class FakeModel:
+                def completion(self, messages, tools=None, **kw):
+                    seen.append([dict(m) for m in messages])
+                    return next(calls)
+
+            def fake_prac(dev, model, arena, duration, practices, st):
+                ver = st.version(dev.snapshot())
+                practices.append("p-" + ver[:6])
+                return {"version": ver, **next(replies)}
+
+            with patch("lab.training.Worker", FakeWorker), patch("lab.training.workspace_call", fake_ws), \
+                 patch("lab.training.practice", fake_prac), redirect_stdout(io.StringIO()):
+                out, _ = develop(store, FakeModel(), r1, "standard", parent, "ctx", max_steps=20)
+
+            self.assertEqual(out["player.py"], "# v4\n")
+            fb_s7 = json.loads(seen[7][-1]["content"])
+            self.assertIn("4 consecutive modified practices without inspecting practice logs", fb_s7.get("warning", ""))
+            self.assertIn("still does not exceed incumbent's eval@480s 9.07", fb_s7.get("warning", ""))
+            self.assertIn("/tmp/last-actions.jsonl", fb_s7.get("warning", ""))
+            self.assertIn("stop blind edit-practice guessing", fb_s7.get("warning", ""))
+            fb_s10 = json.loads(seen[10][-1]["content"])
+            self.assertNotIn("without inspecting practice logs", fb_s10.get("warning", ""))
+            fb_s11 = json.loads(seen[11][-1]["content"])
+            self.assertNotIn("warning", fb_s11)
+
 

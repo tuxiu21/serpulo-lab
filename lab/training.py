@@ -1162,6 +1162,7 @@ def develop(store, model, number, profile, parent, context, max_steps):
     failed_practice_streak = 0
     total_failed_practices = 0
     no_new_milestone_practices = 0
+    blind_practice_streak = 0
     regression_streak = 0
     blocked_repeat_streak = 0
     shell_no_edit_streak = 0
@@ -1280,6 +1281,9 @@ def develop(store, model, number, profile, parent, context, max_steps):
                         shell_error_streak = 0
                         shell_no_edit_streak += 1
                         read_only_streak += 1
+                        cmd_text = str(call.get("command") or "")
+                        if any(tok in cmd_text for tok in ("last-actions", "last-observations", "last-player", "/tmp/last-")):
+                            blind_practice_streak = 0
                         norm_out = result.strip() if isinstance(result, str) else ""
                         workspace_changed = False
                         if (
@@ -1369,6 +1373,7 @@ def develop(store, model, number, profile, parent, context, max_steps):
                         last_good_files = None
                         pending_submit_summary = None
                         no_new_milestone_practices = 0
+                        blind_practice_streak = 0
                         modified_practiced_arenas.clear()
                         last_workspace_ver = parent
                     else:
@@ -1550,6 +1555,7 @@ def develop(store, model, number, profile, parent, context, max_steps):
                                     if same_round_inc_prog is not None:
                                         inc_ceiling = same_round_inc_prog if inc_ceiling is None else max(inc_ceiling, same_round_inc_prog)
                                     beat_inc_at_t = inc_ceiling is not None and prog > inc_ceiling + 0.05
+                                    beat_inc_eval = prog > float(arena_base["mean_progress"]) + 0.05
                                     if duration >= 120:
                                         if unlocked or beat_inc_at_t:
                                             no_new_milestone_practices = 0
@@ -1560,8 +1566,28 @@ def develop(store, model, number, profile, parent, context, max_steps):
                                                     f"{no_new_milestone_practices} modified practices unlocked 0 new milestones "
                                                     f"(still missing on {call['arena']}: {still_missing[:5]}); reducing action errors "
                                                     f"or tuning existing drills/belts alone will not beat incumbent "
-                                                    f"{arena_base['mean_progress']}—target a missing milestone and use building() "
-                                                    "to diagnose stalled blocks."
+                                                    f"{arena_base['mean_progress']}—target a missing milestone and inspect "
+                                                    "/tmp/last-actions.jsonl, /tmp/last-observations.jsonl, or building() state "
+                                                    "to diagnose stalled blocks or unit behavior."
+                                                )
+                                        if unlocked or beat_inc_eval:
+                                            blind_practice_streak = 0
+                                        else:
+                                            blind_practice_streak += 1
+                                            if blind_practice_streak >= 4:
+                                                short_tie_note = (
+                                                    f" (scoring {report.get('progress')} in {duration}s still does not exceed "
+                                                    f"incumbent's eval@{eval_seconds}s {arena_base['mean_progress']})"
+                                                    if beat_inc_at_t and duration < eval_seconds
+                                                    else ""
+                                                )
+                                                practice_warnings.append(
+                                                    f"{blind_practice_streak} consecutive modified practices without inspecting "
+                                                    f"practice logs unlocked 0 new milestones and did not exceed incumbent "
+                                                    f"eval@{eval_seconds}s ({arena_base['mean_progress']}){short_tie_note}; "
+                                                    "stop blind edit-practice guessing—run one shell script to inspect "
+                                                    "/tmp/last-actions.jsonl, /tmp/last-observations.jsonl, and /tmp/last-player.log "
+                                                    "to confirm why the targeted milestone is still 0 before the next practice."
                                                 )
                                 elif same_round_inc_prog is not None:
                                     beat_inc_at_t = prog > same_round_inc_prog + 0.05
